@@ -386,9 +386,18 @@ the build loop and the screenshots all behave identically; only the model behind
 | **Z.ai** | `glm-4.7-flash` | free tier | no |
 | **OpenRouter** | `qwen/qwen3-coder:free` (coding) or `nvidia/nemotron-3.5-super-vl:free` (vision) | free tier | no |
 | **Ollama** | see [Local models](#local-models-install-download-and-pick-a-model-per-job) | free forever, local | no — no account at all |
+| **Arena API** | `arena-auto` (Arena Router) | paid — charged to your workspace balance | no card to start, but no standing free tier |
 | Anthropic | Claude Sonnet 4.5 | paid | yes |
 
-- **Refresh free models** asks OpenRouter for its current `:free` roster, because that list rotates.
+- **Arena API** is a gateway in front of many models and speaks the same Anthropic protocol, so it
+  slots into the same picker. Its default, **Arena Router** (`arena-auto`), picks a model per request
+  and is tuned for coding tools; direct models are listed too when your key can call them. Two things
+  to know: every request is charged to your workspace balance, and the router does not say which model
+  answered, so a reply can come from a different model than the one before it. It also does not fail
+  over — a 429 means wait and retry, not switch models. Keys come from
+  `platform.arena.ai/dashboard/keys`.
+- **Refresh models** asks the selected provider for its current roster — OpenRouter for its `:free`
+  list (which rotates), Arena for everything the key can call.
   **Test connection** does a real round trip, so a bad key fails in Settings rather than mid-edit.
 - Each model is labelled with what it can do. A model **without tool calling cannot edit files** — the
   app says so instead of letting a run fail halfway. **Vision** is only needed for clips and screenshots.
@@ -700,6 +709,22 @@ finished project — an old release, one of your forks, or an example mod — pi
 target Minecraft version and loader, and it tells you what is involved *before*
 it changes anything.
 
+**It accepts a built jar too.** Press **Pick a mod jar…** instead of **Browse
+folder…** and choose any `.jar` you have: a release download, a jar from a pack's
+`mods` folder, something a friend sent you. The jar is identified from its own
+metadata (`neoforge.mods.toml`, `mods.toml`, `fabric.mod.json` or `mcmod.info`),
+then decompiled with Vineflower into a staging project and ported exactly like a
+folder — same plan, same `MIGRATION.md`, same target project. The first plan or
+convert decompiles once and caches the result for that exact jar, so pressing
+Convert after planning does not pay the cost twice. The jar itself is never
+modified.
+
+Two things to be honest about: decompiled code is not the original source
+(Vineflower reconstructs it from bytecode, so names can be renamed and comments
+are gone), and a jar that declares no Minecraft version or mod id is identified
+from its file name, which the detection panel labels as a guess rather than
+presenting it as fact.
+
 It reads what the project actually is from `gradle.properties`, the build script,
 `mods.toml` and `fabric.mod.json` — not from the folder name, because an old mod is
 usually called something like `icbm-classic-1.12.2-6.4.1` and stops being true the
@@ -744,6 +769,8 @@ never pretends a one-ended project is a clean two-ended port.
 **Nothing is destroyed.** The original folder is never written to. A `backup-…`
 copy is made inside it first, and the new project goes in a folder of its own —
 a half-migrated mod is the last thing you want to be holding the only copy of.
+That holds for a jar as well: it is only ever read. Backing up a staging folder of
+decompiled code would be pointless, so that step is skipped for jar sources.
 
 ## Updating the mods in a modpack
 

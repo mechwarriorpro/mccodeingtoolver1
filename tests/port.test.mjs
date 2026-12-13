@@ -393,6 +393,80 @@ check('it tells the agent how to proceed', () => {
 
 check('it is dated', () => assert.match(report, /2026-05-01/))
 
+console.log('\nporting code that came from a jar')
+
+check('a jar origin is recorded in MIGRATION.md, so the agent knows the code was decompiled', () => {
+  const plan = port.planPort(fixture('j1', FORGE_1201), { loader: 'neoforge', mcVersion: '1.21.1' })
+  const plain = port.migrationReport(plan, new Date('2026-05-01T00:00:00Z'))
+  assert.doesNotMatch(plain, /decompiled from/i, 'a project source must not claim to be decompiled')
+  const text = port.migrationReport(plan, new Date('2026-05-01T00:00:00Z'), undefined, {
+    kind: 'jar',
+    file: 'thing-1.20.1-1.2.0.jar',
+    decompiled: true
+  })
+  assert.match(text, /decompiled from/i)
+  assert.match(text, /thing-1\.20\.1-1\.2\.0\.jar/)
+})
+
+check('a jar-sourced conversion records its origin and is not backed up', () => {
+  const src = fixture('j2', FORGE_1201)
+  const target = path.join(root, `j2-out-${seq++}`)
+  const res = port.convertProject({
+    sourceDir: src,
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false,
+    origin: { kind: 'jar', file: 'thing-1.20.1-1.2.0.jar', decompiled: true }
+  })
+  assert.equal(res.ok, true, res.error)
+  const report = fs.readFileSync(path.join(target, 'MIGRATION.md'), 'utf8')
+  assert.match(report, /decompiled from `thing-1\.20\.1-1\.2\.0\.jar`/)
+  const note = JSON.parse(fs.readFileSync(path.join(target, '.agent/port.json'), 'utf8'))
+  assert.equal(note.origin.kind, 'jar')
+  assert.equal(note.origin.decompiled, true)
+  assert.equal(note.origin.file, 'thing-1.20.1-1.2.0.jar')
+})
+
+check('a project-sourced conversion carries no jar origin', () => {
+  const target = path.join(root, `j3-out-${seq++}`)
+  const res = port.convertProject({
+    sourceDir: fixture('j3', FORGE_1201),
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false
+  })
+  assert.equal(res.ok, true, res.error)
+  const note = JSON.parse(fs.readFileSync(path.join(target, '.agent/port.json'), 'utf8'))
+  assert.equal(note.origin, undefined)
+})
+
+check('a staging project keeps its jar identity when re-detected, so a plan says where it came from', () => {
+  const staging = fixture('j4', { ...FORGE_1201, '.jarport.json': JSON.stringify({
+    jarPath: path.join(os.tmpdir(), 'mods', 'thing-1.20.1-1.2.0.jar'),
+    jarFile: 'thing-1.20.1-1.2.0.jar',
+    size: 45213,
+    mtimeMs: 1,
+    modId: 'thing',
+    javaFiles: 3,
+    resources: 4,
+    mcVersion: '1.20.1'
+  }) })
+  const p = port.detectProject(staging)
+  assert.equal(p.sourceKind, 'jar')
+  assert.equal(p.jarFile, 'thing-1.20.1-1.2.0.jar')
+  assert.equal(p.jarSize, 45213)
+  // The plan is built on exactly this detection, so it carries the same origin.
+  const plan = port.planPort(staging, { loader: 'neoforge', mcVersion: '1.21.1' })
+  assert.equal(plan.from.sourceKind, 'jar')
+  assert.equal(plan.from.jarFile, 'thing-1.20.1-1.2.0.jar')
+})
+
+check('a real project is not mistaken for a staging project', () => {
+  const p = port.detectProject(fixture('j5', FORGE_1201))
+  assert.equal(p.sourceKind, undefined)
+  assert.equal(p.jarPath, undefined)
+})
+
 console.log('\nhelpers')
 
 check('the toolchain is named per loader', () => {

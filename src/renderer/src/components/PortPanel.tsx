@@ -26,18 +26,25 @@ function loaderLabel(l: string): string {
 }
 
 /**
- * Move an existing project to another Minecraft version, another loader, or both.
+ * Move an existing project — or a built mod jar — to another Minecraft version,
+ * another loader, or both.
  *
  * The distinction that matters: nothing here rewrites your code. It reads what
  * the project actually is, generates a correct project for the target, carries
  * the sources and assets across, and writes down precisely which API changes are
  * left. The old folder is never modified — a half-ported mod is the one thing you
  * do not want to be holding the only copy of.
+ *
+ * A jar is accepted too: it is read from its own metadata, decompiled into a
+ * staging project, and then ported exactly like a folder. The jar itself is
+ * never modified.
  */
 export default function PortPanel({ onToast, onEditProject, activeDir }: Props): JSX.Element {
   const [sourceDir, setSourceDir] = useState('')
   const [project, setProject] = useState<DetectedProject | null>(null)
   const [detectError, setDetectError] = useState('')
+  /** The version a jar was built for, when the jar does not declare one itself. */
+  const [fromMc, setFromMc] = useState('')
 
   const [mcVersions, setMcVersions] = useState<{ id: string; loaders: Loader[] }[]>([])
   const [mc, setMc] = useState('1.21.1')
@@ -85,10 +92,11 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     setResult(null)
     setDetectError('')
     setProject(null)
+    setFromMc('')
     if (!dir) return
     const res = await api.port.detect(dir)
     if (!res.ok || !res.project) {
-      setDetectError(res.error ?? 'That folder could not be read as a mod project.')
+      setDetectError(res.error ?? 'That folder or jar could not be read as a mod.')
       return
     }
     setProject(res.project)
@@ -99,11 +107,19 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     if (dir) await detect(dir)
   }
 
+  async function pickJar(): Promise<void> {
+    const [jar] = await api.dialog.pickFiles({
+      title: 'Pick the mod jar to update',
+      filters: [{ name: 'Mod jar', extensions: ['jar'] }]
+    })
+    if (jar) await detect(jar)
+  }
+
   async function makePlan(): Promise<void> {
     if (!project) return
     setBusy(true)
     try {
-      const res = await api.port.plan({ dir: sourceDir, loader, mcVersion: mc })
+      const res = await api.port.plan({ dir: sourceDir, loader, mcVersion: mc, fromMcVersion: fromMc || undefined })
       if (!res.ok || !res.plan) {
         onToast(res.error ?? 'Could not work out a plan', 'err')
         return
@@ -126,7 +142,8 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
         targetDir: joinPath(parent, name),
         loader,
         mcVersion: mc,
-        backup: true
+        backup: true,
+        fromMcVersion: fromMc || undefined
       })
       if (!res.ok) {
         onToast(res.error ?? 'The conversion failed', 'err')
@@ -155,12 +172,21 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
 
   const blockers = plan?.blockers ?? []
   const apiSteps = (plan?.manual ?? []).filter((m) => m.kind === 'api')
+  const fromJar = project?.sourceKind === 'jar'
+  /** A jar that declares no Minecraft version cannot be planned until one is given. */
+  const needsJarVersion = !!fromJar && !project?.mcVersion && !fromMc.trim()
+  const jarSizeLabel =
+    project?.jarSize != null
+      ? project.jarSize >= 1024 * 1024
+        ? `${(project.jarSize / (1024 * 1024)).toFixed(1)} MB`
+        : `${Math.max(1, Math.round(project.jarSize / 1024))} KB`
+      : ''
 
   return (
     <div className="port">
       <p className="hint">
-        Takes a finished mod — an old release, a fork of an example, or the project you are working on — and builds it for a
-        different Minecraft version, a different loader, or both.
+        Takes a finished mod — an old release, a fork of an example, the project you are working on, or a built mod jar — and
+        builds it for a different Minecraft version, a different loader, or both.
       </p>
 
       {activeDir && (
@@ -170,16 +196,21 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
       )}
 
       <label className="field">
-        <span>Project to update</span>
+        <span>Project or mod jar to update</span>
         <div className="row">
           <input
             value={sourceDir}
-            placeholder="No folder chosen"
+            placeholder="No folder or jar chosen"
             onChange={(e) => void detect(e.target.value)}
             spellCheck={false}
           />
-          <button onClick={() => void pick()}>Browse…</button>
+          <button onClick={() => void pick()}>Browse folder…</button>
+          <button onClick={() => void pickJar()}>Pick a mod jar…</button>
         </div>
+        <span className="hint">
+          A jar is read from its own metadata and decompiled into a staging project, then ported like a folder. The jar itself
+          is never modified.
+        </span>
       </label>
 
       {candidates.length > 0 && (
@@ -207,10 +238,20 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
         <div className="card">
           <h4>Detected</h4>
           <div className="kv">
+            <span>Source</span>
+            <b>{fromJar ? `Mod jar${jarSizeLabel ? ` (${jarSizeLabel})` : ''}` : 'Project folder'}</b>
+            {fromJar && project.jarFile && (
+              <>
+                <span>Jar file</span>
+                <b>
+                  <code>{project.jarFile}</code>
+                </b>
+              </>
+            )}
             <span>Loader</span>
             <b>{project.loader === 'unknown' ? 'not recognised' : loaderLabel(project.loader)}</b>
             <span>Minecraft</span>
-            <b>{project.mcVersion ?? 'not declared'}</b>
+            <b>{project.mcVersion ?? (fromMc.trim() ? `${fromMc.trim()} (you told it)` : 'not declared')}</b>
             <span>Layout</span>
             <b>{project.layout}</b>
             <span>Sources</span>
@@ -220,16 +261,39 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
             <span>Mod id</span>
             <b>{project.modId ?? '—'}</b>
           </div>
-          <p className="hint">
-            Read from {summaryLine ? 'the build files' : 'the project'}, not from the folder name — old mods are usually
-            named after the version they were built for.
-          </p>
+          {fromJar ? (
+            <p className="hint">
+              Read from the jar&apos;s own metadata{summaryLine ? ` (${summaryLine})` : ''}. When you show the plan or create the
+              updated project, the jar is decompiled with Vineflower into a staging project first — that takes a little while
+              the first time. Decompiled code is not the original source, and the jar itself is never touched.
+            </p>
+          ) : (
+            <p className="hint">
+              Read from {summaryLine ? 'the build files' : 'the project'}, not from the folder name — old mods are usually
+              named after the version they were built for.
+            </p>
+          )}
           {project.midUpgrade && (
             <div className="hint warn">
               This project is already part way through an upgrade: the sources ask for Java {project.declaredJava} but
               gradle.properties declares {project.mcVersion}, which needs Java {project.expectedJava}. The port starts
               from the declared version and copies the sources as they are, so some of the work may already be done.
             </div>
+          )}
+          {fromJar && !project.mcVersion && (
+            <label className="field">
+              <span>Which Minecraft version was this jar built for?</span>
+              <input
+                value={fromMc}
+                placeholder="e.g. 1.20.1"
+                onChange={(e) => setFromMc(e.target.value)}
+                spellCheck={false}
+              />
+              <span className="hint">
+                The jar does not declare one, so there is nothing to compare against. Without it the port cannot work out
+                which API changes apply.
+              </span>
+            </label>
           )}
           {project.legacyFiles.length > 0 && (
             <p className="hint">
@@ -264,8 +328,14 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
             </select>
           </label>
         </div>
-        <button disabled={!project || busy} onClick={() => void makePlan()}>
-          {busy ? 'Working…' : 'Show what this involves'}
+        <button disabled={!project || busy || needsJarVersion} onClick={() => void makePlan()}>
+          {busy
+            ? fromJar
+              ? 'Decompiling jar…'
+              : 'Working…'
+            : needsJarVersion
+              ? 'Enter the jar’s Minecraft version first'
+              : 'Show what this involves'}
         </button>
       </div>
 
@@ -313,11 +383,20 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
               )}
 
               <button disabled={busy} onClick={() => void convert()}>
-                {busy ? 'Converting…' : 'Create the updated project'}
+                {busy ? (fromJar ? 'Decompiling and converting…' : 'Converting…') : 'Create the updated project'}
               </button>
               <p className="hint">
-                The original folder is not touched. A <code>backup-…</code> copy is written inside it first, and the new
-                project goes in a folder of its own.
+                {fromJar ? (
+                  <>
+                    The jar is not touched. It is decompiled into a staging project, and the updated project goes in a folder of
+                    its own.
+                  </>
+                ) : (
+                  <>
+                    The original folder is not touched. A <code>backup-…</code> copy is written inside it first, and the new
+                    project goes in a folder of its own.
+                  </>
+                )}
               </p>
             </>
           )}

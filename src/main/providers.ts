@@ -20,7 +20,7 @@
  *     The UI shows those flags rather than a blanket "free!" badge.
  */
 
-export type ProviderId = 'anthropic' | 'zai' | 'openrouter' | 'deepseek' | 'ollama'
+export type ProviderId = 'anthropic' | 'zai' | 'openrouter' | 'deepseek' | 'arena' | 'ollama'
 
 export interface ProviderDef {
   id: ProviderId
@@ -86,6 +86,16 @@ export const PROVIDERS: ProviderDef[] = [
     note: 'Has an Anthropic-compatible endpoint and is very cheap, but there is no standing free tier. Useful as a low-cost fallback.'
   },
   {
+    id: 'arena',
+    label: 'Arena API',
+    signupUrl: 'https://platform.arena.ai/dashboard/keys',
+    // Arena speaks the Anthropic protocol at the gateway root (no /v1 suffix —
+    // the SDK appends /v1/messages itself). The OpenAI-compatible base URL is
+    // https://api.arena.ai/v1, but this app only needs the Anthropic one.
+    baseUrl: 'https://api.arena.ai',
+    note: 'Anthropic-compatible gateway in front of many models. The default Arena Router (arena-auto) picks a model per request and is tuned for coding tools; direct models need paid or promotional funds. Create a key on the Arena dashboard.'
+  },
+  {
     id: 'ollama',
     label: 'Ollama (local)',
     signupUrl: 'https://ollama.com/download',
@@ -101,6 +111,7 @@ export const DEFAULT_MODELS: Record<ProviderId, string> = {
   zai: 'glm-4.7-flash',
   openrouter: 'openrouter/free',
   deepseek: 'deepseek-chat',
+  arena: 'arena-auto',
   ollama: 'qwen3-coder'
 }
 
@@ -202,6 +213,26 @@ export const KNOWN_MODELS: Record<ProviderId, ProviderModel[]> = {
     { id: 'deepseek-chat', label: 'DeepSeek Chat', free: false, tools: true, vision: false, limits: 'paid, ~$0.28/M in', context: '128K' },
     { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', free: false, tools: true, vision: false, limits: 'paid', context: '128K' }
   ],
+  arena: [
+    {
+      id: 'arena-auto',
+      label: 'Arena Router (auto)',
+      free: false,
+      tools: true,
+      vision: true,
+      limits: 'router picks a model per request; charged to your workspace balance',
+      context: 'up to 1M (router)'
+    },
+    {
+      id: 'coding-router-preview',
+      label: 'Arena Coding Router (preview)',
+      free: false,
+      tools: true,
+      vision: true,
+      limits: 'older router id, kept for keys created before the arena-auto rename',
+      context: 'up to 1M (router)'
+    }
+  ],
   ollama: [
     { id: 'qwen3-coder', label: 'qwen3-coder', free: true, tools: true, vision: false, limits: 'local, free forever', context: 'depends on model' },
     { id: 'qwen3', label: 'qwen3', free: true, tools: true, vision: false, limits: 'local', context: 'depends on model' },
@@ -295,6 +326,48 @@ export function parseOpenRouterModels(json: unknown): ProviderModel[] {
   return out.sort((a, b) => a.id.localeCompare(b.id))
 }
 
+/**
+ * Turn an Arena `GET /v1/models` response into provider models.
+ *
+ * Arena returns an OpenAI-style list (`{ data: [{ id, ... }] }`). Unlike
+ * OpenRouter there is no pricing block to filter on — every model the key can
+ * call is listed, paid or promotional — so nothing is dropped here. Vision is
+ * only claimed when the entry says so, except for the router, which is
+ * documented as vision-capable.
+ */
+export function parseArenaModels(json: unknown): ProviderModel[] {
+  const root = json as {
+    data?: { id?: string; name?: string; context_length?: number; architecture?: { input_modalities?: string[] } }[]
+    models?: { id?: string; name?: string }[]
+  }
+  const data = Array.isArray(root?.data) ? root.data : Array.isArray(root?.models) ? root.models : []
+  const out: ProviderModel[] = []
+  for (const m of data) {
+    const id = m.id
+    if (!id) continue
+    const modalities = (m as { architecture?: { input_modalities?: string[] } }).architecture?.input_modalities ?? []
+    const isRouter = id === 'arena-auto' || id === 'coding-router-preview'
+    out.push({
+      id,
+      label: m.name || (isRouter ? 'Arena Router (auto)' : id),
+      free: false,
+      tools: true,
+      vision: isRouter || modalities.includes('image'),
+      limits: isRouter ? 'router picks a model per request; charged to your workspace balance' : 'charged to your workspace balance',
+      context: (m as { context_length?: number }).context_length
+        ? `${Math.round(((m as { context_length?: number }).context_length as number) / 1000)}K`
+        : isRouter
+          ? 'up to 1M (router)'
+          : undefined
+    })
+  }
+  // The router first: it is the default and the one tuned for coding tools.
+  return out.sort((a, b) => {
+    const rank = (id: string): number => (id === 'arena-auto' ? 0 : id === 'coding-router-preview' ? 1 : 2)
+    return rank(a.id) - rank(b.id) || a.id.localeCompare(b.id)
+  })
+}
+
 /** Turn an Ollama `/api/tags` response into models. */
 export function parseOllamaModels(json: unknown): ProviderModel[] {
   const models = (json as { models?: { name?: string; details?: { parameter_size?: string } }[] })?.models
@@ -352,6 +425,15 @@ export async function discoverModels(
       if (live.length) return { ok: true, models: live, source: 'live' }
       return { ok: true, models: known, source: 'known', error: 'No free models in the live list; showing the bundled ones.' }
     }
+    if (providerId === 'arena') {
+      const json = await getJson('https://api.arena.ai/v1/models', {
+        Authorization: `Bearer ${apiKey}`,
+        'User-Agent': 'MC-Forge-Agent'
+      })
+      const live = parseArenaModels(json)
+      if (live.length) return { ok: true, models: live, source: 'live' }
+      return { ok: true, models: known, source: 'known', error: 'No models in the live list; showing the bundled ones.' }
+    }
     if (providerId === 'ollama') {
       const json = await getJson('http://localhost:11434/api/tags', {})
       const live = parseOllamaModels(json)
@@ -389,6 +471,12 @@ export function providerCaveats(providerId: ProviderId, model: string): string[]
   }
   if (provider.id === 'zai') {
     out.push('GLM Flash models are free but rate limited; long sessions may pause between turns.')
+  }
+  if (provider.id === 'arena') {
+    out.push(
+      'Arena is a paid gateway: every request is charged to your workspace balance, and direct models need paid or promotional funds. The Arena Router (arena-auto) picks the model for each request, so the exact model behind a reply is not shown in the response.'
+    )
+    out.push('Arena does not fall back to another model when a request fails, and all keys share one rate limit — a 429 means wait and retry, not switch models.')
   }
   if (provider.id === 'ollama') {
     out.push('Local models run on your machine: quality, speed and tool-calling reliability depend on the model and your hardware.')

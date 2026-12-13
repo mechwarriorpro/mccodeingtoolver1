@@ -449,6 +449,11 @@ export interface DetectedProject {
   declaredJava: number | null
   expectedJava: number
   midUpgrade: boolean
+  /** `'jar'` when `dir` is a mod jar file that will be decompiled before porting. */
+  sourceKind?: 'project' | 'jar'
+  jarPath?: string
+  jarFile?: string
+  jarSize?: number
 }
 
 export interface PortStep {
@@ -904,8 +909,8 @@ export interface McfApi {
   }
   port: {
     detect: (dir: string) => Promise<{ ok: boolean; project?: DetectedProject; error?: string }>
-    plan: (opts: { dir: string; loader: Loader; mcVersion: string }) => Promise<{ ok: boolean; plan?: PortPlan; error?: string }>
-    report: (opts: { dir: string; loader: Loader; mcVersion: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
+    plan: (opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => Promise<{ ok: boolean; plan?: PortPlan; error?: string }>
+    report: (opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
     convert: (opts: {
       sourceDir: string
       targetDir: string
@@ -915,6 +920,8 @@ export interface McfApi {
       author?: string
       license?: string
       backup?: boolean
+      /** Which Minecraft version a jar source was built for, when it does not say. */
+      fromMcVersion?: string
     }) => Promise<{
       ok: boolean
       error?: string

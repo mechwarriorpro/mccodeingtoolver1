@@ -56,6 +56,18 @@ export interface DetectedProject {
    * out loud rather than presenting a two-ended port of a one-ended project.
    */
   midUpgrade: boolean
+  /**
+   * Where the detected thing came from. `'jar'` means `dir` is a mod jar file,
+   * not a project folder — the jar is decompiled into a staging project before
+   * it is planned or converted (see jarport.ts). Absent means a project folder.
+   */
+  sourceKind?: 'project' | 'jar'
+  /** Absolute path of the source jar, when `sourceKind` is `'jar'`. */
+  jarPath?: string
+  /** File name of the source jar, when `sourceKind` is `'jar'`. */
+  jarFile?: string
+  /** Size of the source jar in bytes, when `sourceKind` is `'jar'`. */
+  jarSize?: number
 }
 
 const BUILD_FILES = ['build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts']
@@ -240,7 +252,36 @@ export function detectProject(dir: string): DetectedProject {
     legacyFiles,
     declaredJava,
     expectedJava,
-    midUpgrade: declaredJava !== null && declaredJava > expectedJava
+    midUpgrade: declaredJava !== null && declaredJava > expectedJava,
+    // A staging project decompiled from a jar (see jarport.ts) keeps saying so
+    // when it is re-detected, which `planPort` always does. Without this the
+    // plan would describe an anonymous project rather than a jar the user chose.
+    ...stagingIdentity(dir)
+  }
+}
+
+/**
+ * Read the jar marker a staging project carries, if any.
+ *
+ * Inlined rather than imported from jarport.ts: that module imports this one,
+ * and a cycle here would surface as `undefined` at exactly the wrong moment.
+ * The marker is a tiny, stable JSON file, so the small duplication is cheaper
+ * than the cycle.
+ */
+function stagingIdentity(dir: string): Partial<DetectedProject> {
+  const file = path.join(dir, '.jarport.json')
+  if (!fs.existsSync(file)) return {}
+  try {
+    const marker = JSON.parse(fs.readFileSync(file, 'utf8')) as { jarPath?: string; jarFile?: string; size?: number }
+    if (!marker.jarPath) return {}
+    return {
+      sourceKind: 'jar',
+      jarPath: marker.jarPath,
+      jarFile: marker.jarFile ?? path.basename(marker.jarPath),
+      jarSize: marker.size
+    }
+  } catch {
+    return {}
   }
 }
 
@@ -401,7 +442,13 @@ export function planPort(dir: string, target: { loader: Loader; mcVersion: strin
     )
   }
   if (!from.mcVersion) {
-    blockers.push('The current Minecraft version could not be read from this project, so nothing can be compared. Set minecraft_version in gradle.properties first.')
+    // The fix differs by source: a project has a gradle.properties to edit, a
+    // jar does not — its version has to be supplied on the way in.
+    blockers.push(
+      from.sourceKind === 'jar'
+        ? 'This jar does not declare which Minecraft version it was built for, so nothing can be compared. Enter the version it targets in the Update tab and it will be remembered for this jar.'
+        : 'The current Minecraft version could not be read from this project, so nothing can be compared. Set minecraft_version in gradle.properties first.'
+    )
   }
   if (from.layout === 'architectury') {
     blockers.push('This is an Architectury multi-loader project. Only one loader can be generated, so porting it here would throw away the other loader — do it by hand.')
@@ -519,7 +566,8 @@ export function dependencySection(scan: {
 export function migrationReport(
   plan: PortPlan,
   date = new Date(),
-  scan?: Parameters<typeof dependencySection>[0]
+  scan?: Parameters<typeof dependencySection>[0],
+  origin?: ConvertOptions['origin']
 ): string {
   const { from, target } = plan
   const lines: string[] = []
@@ -528,6 +576,14 @@ export function migrationReport(
   lines.push(`Generated ${date.toISOString().slice(0, 10)} by MC Forge Agent.`)
   lines.push('')
   lines.push(`- **From:** ${from.loader} ${from.mcVersion || '(unknown)'} — ${from.layout}`)
+  if (origin?.kind === 'jar') {
+    // The agent has to know this before it starts editing: decompiled code has
+    // no comments, renamed locals and occasional invalid constructs, so a
+    // compile error here is not necessarily a porting error.
+    lines.push(
+      `- **Source:** decompiled from \`${origin.file}\` with Vineflower — reconstructed from bytecode, not the author's original source. Names may be renamed and comments are gone.`
+    )
+  }
   if (from.midUpgrade) {
     lines.push(
       `- **Half migrated already:** sources ask for Java ${from.declaredJava}, the declared Minecraft ` +
@@ -632,6 +688,12 @@ export interface ConvertOptions {
   license?: string
   /** Write a backup of the source first. Default true. */
   backup?: boolean
+  /**
+   * The sources did not come from a project: they were decompiled from this jar
+   * (see jarport.ts). Recorded in MIGRATION.md and `.agent/port.json` because
+   * the agent has to know the code is reconstructed, not the author's own.
+   */
+  origin?: { kind: 'jar'; file: string; decompiled: boolean }
 }
 
 export interface ConvertResult {
@@ -794,7 +856,7 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
 
   // ---- migration report --------------------------------------------------
   const reportPath = path.join(dstAbs, 'MIGRATION.md')
-  fs.writeFileSync(reportPath, migrationReport(plan, new Date(), scan), 'utf8')
+  fs.writeFileSync(reportPath, migrationReport(plan, new Date(), scan, opts.origin), 'utf8')
 
   // The agent should know where to start, without being told twice.
   const agentNote = path.join(dstAbs, '.agent')
@@ -805,6 +867,7 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
       JSON.stringify(
         {
           from: { loader: from.loader, mcVersion: from.mcVersion, modId: from.modId, layout: from.layout },
+          ...(opts.origin ? { origin: opts.origin } : {}),
           to: opts.target,
           copiedSources,
           copiedResources,

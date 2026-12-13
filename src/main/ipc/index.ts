@@ -124,6 +124,7 @@ import {
   touchFork
 } from '../mod/fork'
 import { convertProject, detectProject, migrationReport, planPort } from '../mod/port'
+import { detectJarProject, isJarPath, prepareJarProject } from '../mod/jarport'
 import { detectLoader, detectMcVersion } from '../agent/engine'
 import { readProps } from '../mod/props'
 import { assetLayout, blockstateJson } from '../mod/assets'
@@ -1499,24 +1500,56 @@ export function registerIpc(): void {
    */
   ipcMain.handle('port:detect', (_e, dir: string) => {
     try {
+      // A jar is read from its own metadata, not from a project folder.
+      if (isJarPath(dir)) return { ok: true, project: detectJarProject(dir) }
+      // A jar path that is not a jar is a typo, not a project: saying so beats
+      // "no build files found", which reads as if the folder were the problem.
+      if (/\.jar$/i.test(dir) && !fs.existsSync(dir)) {
+        return { ok: false, error: `There is no jar at ${dir}.` }
+      }
       return { ok: true, project: detectProject(dir) }
     } catch (e) {
       return { ok: false, error: (e as Error).message }
     }
   })
 
-  ipcMain.handle('port:plan', (_e, opts: { dir: string; loader: Loader; mcVersion: string }) => {
+  /**
+   * Turn a jar path into the staging project the port works from.
+   * Returns the folder to plan/convert, or an error when the jar cannot be
+   * decompiled. Project folders pass straight through.
+   */
+  async function portSourceDir(source: string, fromMcVersion?: string): Promise<{ ok: boolean; dir?: string; error?: string }> {
+    if (!isJarPath(source)) return { ok: true, dir: source }
+    const cfg = loadConfig()
+    const prepared = await prepareJarProject(source, {
+      javaPath: cfg.javaPath,
+      decompilerJar: cfg.decompilerJar || undefined,
+      mcVersion: fromMcVersion
+    })
+    if (!prepared.ok || !prepared.dir) return { ok: false, error: prepared.error ?? 'Could not prepare that jar for updating.' }
+    return { ok: true, dir: prepared.dir }
+  }
+
+  ipcMain.handle('port:plan', async (_e, opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => {
     try {
-      const plan = planPort(opts.dir, { loader: opts.loader, mcVersion: opts.mcVersion })
+      const source = await portSourceDir(opts.dir, opts.fromMcVersion)
+      if (!source.ok || !source.dir) return { ok: false, error: source.error }
+      const plan = planPort(source.dir, { loader: opts.loader, mcVersion: opts.mcVersion })
       return { ok: true, plan }
     } catch (e) {
       return { ok: false, error: (e as Error).message }
     }
   })
 
-  ipcMain.handle('port:report', (_e, opts: { dir: string; loader: Loader; mcVersion: string }) => {
+  ipcMain.handle('port:report', async (_e, opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => {
     try {
-      return { ok: true, text: migrationReport(planPort(opts.dir, { loader: opts.loader, mcVersion: opts.mcVersion })) }
+      const source = await portSourceDir(opts.dir, opts.fromMcVersion)
+      if (!source.ok || !source.dir) return { ok: false, error: source.error }
+      const origin = isJarPath(opts.dir) ? { kind: 'jar' as const, file: path.basename(opts.dir), decompiled: true } : undefined
+      return {
+        ok: true,
+        text: migrationReport(planPort(source.dir, { loader: opts.loader, mcVersion: opts.mcVersion }), new Date(), undefined, origin)
+      }
     } catch (e) {
       return { ok: false, error: (e as Error).message }
     }
@@ -1524,7 +1557,7 @@ export function registerIpc(): void {
 
   ipcMain.handle(
     'port:convert',
-    (
+    async (
       _e,
       opts: {
         sourceDir: string
@@ -1535,16 +1568,23 @@ export function registerIpc(): void {
         author?: string
         license?: string
         backup?: boolean
+        fromMcVersion?: string
       }
     ) => {
+      const source = await portSourceDir(opts.sourceDir, opts.fromMcVersion)
+      if (!source.ok || !source.dir) return { ok: false, error: source.error }
+      const fromJar = isJarPath(opts.sourceDir)
       const res = convertProject({
-        sourceDir: opts.sourceDir,
+        sourceDir: source.dir,
         targetDir: opts.targetDir,
         target: { loader: opts.loader, mcVersion: opts.mcVersion },
         modVersion: opts.modVersion,
         author: opts.author,
         license: opts.license,
-        backup: opts.backup
+        // A jar is never modified, and its staging folder is disposable, so
+        // backing it up would only copy decompiled code nobody needs twice.
+        backup: fromJar ? false : opts.backup,
+        origin: fromJar ? { kind: 'jar', file: path.basename(opts.sourceDir), decompiled: true } : undefined
       })
       if (res.ok) send('fork:list-changed')
       return res

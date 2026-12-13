@@ -225,13 +225,13 @@ export default function SettingsModal({ config, onClose, onSaved, onToast, onOpe
                       try {
                         const res = await api.providers.models({ provider: draft.provider || 'anthropic', apiKey })
                         setModels((m) => ({ ...m, [draft.provider || 'anthropic']: res.models }))
-                        setModelSource(res.error ?? (res.source === 'live' ? `Live list: ${res.models.length} free models.` : 'Bundled list.'))
+                        setModelSource(res.error ?? (res.source === 'live' ? `Live list: ${res.models.length} models.` : 'Bundled list.'))
                       } finally {
                         setLoadingModels(false)
                       }
                     }}
                   >
-                    {loadingModels ? 'Refreshing…' : 'Refresh free models'}
+                    {loadingModels ? 'Refreshing…' : 'Refresh models'}
                   </button>
                 </div>
               </div>

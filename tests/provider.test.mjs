@@ -95,6 +95,35 @@ check('the daily limit is stated', /50\/day|50 req/.test(caveats.join(' ')))
 check('Anthropic gets no caveat', prov.providerCaveats('anthropic', 'claude-sonnet-4-5-20250929').length === 0)
 check('Ollama mentions local hardware', /your machine|hardware/i.test(prov.providerCaveats('ollama', 'qwen3-coder').join(' ')))
 
+section('Arena API is a selectable provider')
+check('Arena is in the provider list', prov.PROVIDERS.some((p) => p.id === 'arena'))
+check('Arena uses the gateway root, not /v1', prov.providerBaseUrl('arena') === 'https://api.arena.ai')
+check('Arena keys come from the dashboard keys page', prov.providerById('arena').signupUrl === 'https://platform.arena.ai/dashboard/keys')
+check('Arena needs a key', prov.requiresKey('arena') === true)
+check('Arena default is the router', prov.DEFAULT_MODELS.arena === 'arena-auto')
+check('Arena bundled list has the router with tools and vision', prov.KNOWN_MODELS.arena.some((m) => m.id === 'arena-auto' && m.tools && m.vision))
+check('Arena bundled list keeps the old router id', prov.KNOWN_MODELS.arena.some((m) => m.id === 'coding-router-preview'))
+const arenaEnv = prov.providerEnv('arena', 'arena-key', 'arena-auto')
+check('Arena never carries the Anthropic key', arenaEnv.ANTHROPIC_API_KEY === '')
+check('Arena key goes in the auth token', arenaEnv.ANTHROPIC_AUTH_TOKEN === 'arena-key')
+check('Arena model alias is forced', arenaEnv.ANTHROPIC_MODEL === 'arena-auto')
+const arenaLive = prov.parseArenaModels({
+  data: [
+    { id: 'arena-auto' },
+    { id: 'some-direct-model', name: 'Some Model', architecture: { input_modalities: ['text', 'image'] }, context_length: 200000 },
+    { id: 'text-only-model', architecture: { input_modalities: ['text'] } }
+  ]
+})
+check('Arena live list keeps every model the key can call', arenaLive.length === 3)
+check('Arena router sorts first', arenaLive[0].id === 'arena-auto')
+check('Arena router is vision capable', arenaLive.find((m) => m.id === 'arena-auto')?.vision === true)
+check('Arena vision comes from modalities', arenaLive.find((m) => m.id === 'some-direct-model')?.vision === true)
+check('Arena text-only model is not marked visionary', arenaLive.find((m) => m.id === 'text-only-model')?.vision === false)
+check('Arena context is shown as K', arenaLive.find((m) => m.id === 'some-direct-model')?.context === '200K')
+check('Arena malformed payload yields no models', prov.parseArenaModels({ nope: true }).length === 0)
+check('Arena null payload is tolerated', prov.parseArenaModels(null).length === 0)
+check('Arena caveats say it is paid', /paid|charged|balance/i.test(prov.providerCaveats('arena', 'arena-auto').join(' ')))
+
 section('agent capability is gated on tool calling')
 check('a tool-less model is not agent capable', prov.agentCapable({ id: 'x', label: 'x', free: true, tools: false, vision: true }) === false)
 check('a tool-capable model is', prov.agentCapable({ id: 'y', label: 'y', free: true, tools: true, vision: false }) === true)
