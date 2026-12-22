@@ -102,7 +102,11 @@ check('a plan with nothing to port returns nothing, not everything', () => {
   const target = { mcVersion: '1.21.1', loader: 'neoforge' }
   const dir = pp.portProjectDir('/pack', { modId: 'oldonly', file: 'mods/oldonly.jar' }, target)
 
-  check('the project lives inside the pack, so it travels with it', dir.startsWith('/pack'), dir)
+  // `path.relative` rather than a `startsWith('/pack')`: on Windows the same
+  // join comes back with backslashes, and a check that only passes on POSIX
+  // would take the release build down over a separator.
+  const rel = path.relative('/pack', dir)
+  check('the project lives inside the pack, so it travels with it', !!rel && !rel.startsWith('..') && !path.isAbsolute(rel), `${dir}  (relative to the pack: ${rel})`)
   check('under a dot-folder, where the survey does not look', dir.includes(`${path.sep}.ported${path.sep}`), dir)
   check('named for the mod, version and loader, so two ports do not collide', () => {
     const other = pp.portProjectDir('/pack', { modId: 'oldonly', file: 'mods/oldonly.jar' }, { mcVersion: '1.20.1', loader: 'forge' })
