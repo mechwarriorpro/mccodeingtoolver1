@@ -239,6 +239,77 @@ export function extractJarResources(jarPath: string, destDir: string): number {
 }
 
 /**
+ * Move the decompiler's stray resource copies out of the source tree.
+ *
+ * Vineflower writes a jar's non-class entries next to the `.java` files it
+ * emits, so a freshly staged project has textures, models and `mcmod.info`
+ * sitting inside `src/main/java`. Gradle packs `src/main/resources` and only
+ * that, so anything left behind survives the port and then quietly vanishes
+ * from the mod the port builds — the asset is "carried across" on every count
+ * and still missing from the jar.
+ *
+ * It moves rather than deletes. A file the extractor deliberately skipped
+ * (signatures, legacy metadata) is only removed when the destination already
+ * holds it, so this cannot lose a file that nothing else has a copy of.
+ * Empty folders the walk leaves behind are pruned, because a source tree full
+ * of `assets/` with nothing in it reads like data loss.
+ */
+export function tidyStagedSources(javaRoot: string, resourcesRoot: string): { moved: number; removed: number } {
+  let moved = 0
+  let removed = 0
+  const walk = (rel: string): void => {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(path.join(javaRoot, rel), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      const childRel = rel ? `${rel}/${e.name}` : e.name
+      if (e.isDirectory()) {
+        walk(childRel)
+        continue
+      }
+      if (!e.isFile() || childRel.endsWith('.java')) continue
+      const src = path.join(javaRoot, childRel)
+      const dst = path.join(resourcesRoot, childRel)
+      if (fs.existsSync(dst)) {
+        fs.rmSync(src, { force: true })
+        removed++
+        continue
+      }
+      try {
+        fs.mkdirSync(path.dirname(dst), { recursive: true })
+        fs.renameSync(src, dst)
+        moved++
+      } catch {
+        /* an unreadable file stays where it was rather than being lost */
+      }
+    }
+  }
+  const prune = (rel: string): void => {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(path.join(javaRoot, rel), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (e.isDirectory()) prune(rel ? `${rel}/${e.name}` : e.name)
+    }
+    if (!rel) return
+    try {
+      fs.rmdirSync(path.join(javaRoot, rel))
+    } catch {
+      /* not empty — it still has sources in it */
+    }
+  }
+  walk('')
+  prune('')
+  return { moved, removed }
+}
+
+/**
  * Deterministic staging folder for one jar build.
  *
  * `mcVersion` is part of the key because it changes what the staging project
@@ -434,6 +505,11 @@ export async function prepareJarProject(
     marker.mcVersion === (suppliedMc ?? detected.mcVersion ?? '') &&
     countJavaFiles(javaRoot) > 0
   ) {
+    // A staging folder from before this tidy existed still has the
+    // decompiler's copies in the source tree; run it so reuse is not a
+    // way to keep the old layout. It finds nothing on a folder already
+    // tidied, so calling it every time costs one walk.
+    tidyStagedSources(javaRoot, resourcesRoot)
     return { ok: true, dir: staging, project: detectProject(staging), javaFiles: marker.javaFiles, resources: marker.resources, reused: true }
   }
 
@@ -455,6 +531,9 @@ export async function prepareJarProject(
   }
 
   const resources = extractJarResources(jarPath, resourcesRoot)
+  // The decompiler's own copies of the jar's resources are still sitting in
+  // the source tree at this point; put them where the build reads from.
+  tidyStagedSources(javaRoot, resourcesRoot)
 
   const modId = validModId(detected.modId ?? slugify(path.basename(jarPath, '.jar')))
   const modName = detected.modName ?? modId
