@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, type DetectedProject, type Loader, type PortPlan } from '../lib/api'
 
 interface Props {
@@ -96,7 +96,17 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     }
   }, [mc, mcVersions, loader])
 
+  /**
+   * Which detect call is the current one.
+   *
+   * The field fires a detect per keystroke, and a slow answer for an older
+   * folder can land after a fast one for the newer — which is how the panel
+   * ended up showing the previous project after a new one was chosen.
+   */
+  const detectSeq = useRef(0)
+
   async function detect(dir: string): Promise<void> {
+    const seq = ++detectSeq.current
     setSourceDir(dir)
     setPlan(null)
     setResult(null)
@@ -105,6 +115,7 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     setFromMc('')
     if (!dir) return
     const res = await api.port.detect(dir)
+    if (seq !== detectSeq.current) return
     if (!res.ok || !res.project) {
       setDetectError(res.error ?? 'That folder or jar could not be read as a mod.')
       return
@@ -120,9 +131,46 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
   async function pickJar(): Promise<void> {
     const [jar] = await api.dialog.pickFiles({
       title: 'Pick the mod jar to update',
-      filters: [{ name: 'Mod jar', extensions: ['jar'] }]
+      // `.zip` as well as `.jar`: a 1.2.5 pack ships most of its mods as zips,
+      // and the jar path accepts them already — only the picker said no.
+      filters: [{ name: 'Mod jar or zip', extensions: ['jar', 'zip'] }]
     })
     if (jar) await detect(jar)
+  }
+
+  /*
+   * A plan describes the target it was made for. Changing the target — or the
+   * version the jar came from, or what the conversion will do about blockstates
+   * — makes it a description of something the user is no longer asking for, so
+   * it is dropped rather than left on screen next to the new selection.
+   */
+  useEffect(() => {
+    setPlan(null)
+    setResult(null)
+  }, [mc, loader, fromMc, blockVariants])
+
+  /** Ask for the one file that answers which loader calls still exist. */
+  async function pickLoaderApi(): Promise<void> {
+    const ask = plan?.needsLoaderApi
+    if (!ask) return
+    const [file] = await api.dialog.pickFiles({
+      title: `Pick the ${ask.label} jar or zip`,
+      filters: [{ name: 'Loader jar or zip', extensions: ['jar', 'zip'] }]
+    })
+    if (!file) return
+    setBusy(true)
+    try {
+      const res = await api.port.scanLoaderApi({ file, loader: ask.loader, mcVersion: ask.mcVersion })
+      if (!res.ok) {
+        onToast(res.error ?? 'That file could not be scanned.', 'err')
+        return
+      }
+      const name = file.split(/[\\/]/).pop() ?? file
+      onToast(`Indexed ${res.classes} public classes from ${name}`, 'ok')
+      await makePlan()
+    } finally {
+      setBusy(false)
+    }
   }
 
   async function makePlan(): Promise<void> {
@@ -374,6 +422,28 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
                 <div key={b}>{b}</div>
               ))}
             </div>
+          )}
+
+          {plan.needsLoaderApi && !plan.alreadyTarget && (
+            <div className="card" style={{ marginTop: 10 }}>
+              <h4>Loader API needed — {plan.needsLoaderApi.label}</h4>
+              <p>{plan.needsLoaderApi.why}</p>
+              <button disabled={busy} onClick={() => void pickLoaderApi()}>
+                Pick the {plan.needsLoaderApi.label} jar or zip…
+              </button>
+              <p className="hint">
+                Get it from the loader&apos;s own site — Forge, NeoForge and Fabric each publish a single jar — then pick it
+                here. It is scanned once for its public classes and remembered, so the next port to this version will not
+                ask again. Nothing is downloaded automatically.
+              </p>
+            </div>
+          )}
+
+          {plan.apiChecked && (
+            <p className="hint">
+              Checked {plan.apiChecked.checked} loader API call{plan.apiChecked.checked === 1 ? '' : 's'} against{' '}
+              <code>{plan.apiChecked.source}</code> ({plan.apiChecked.classes} public classes).
+            </p>
           )}
 
           {!plan.alreadyTarget && blockers.length === 0 && (

@@ -25,6 +25,7 @@ import { scaffoldProject, templateRoot } from './scaffold'
 import { sourceJavaLevel } from '../build/gradle'
 import { compareMcVersions, type Loader } from '../versions/catalog'
 import { rewriteAssetVariants, type VariantRewriteReport } from './blockvariants'
+import { checkApiCalls, findRenames, readLoaderApi, scanApiCalls, type LoaderApiFindings } from './loaderapi'
 
 export type Layout = 'neoforge' | 'forge-gradle' | 'architectury' | 'fabric' | 'unknown'
 
@@ -313,6 +314,26 @@ export interface PortPlan {
   preserve: string[]
   /** One-paragraph summary for the UI and the migration report. */
   summary: string
+  /**
+   * The target loader's API, when the mod uses loader APIs and we do not have
+   * that version's index yet.
+   *
+   * Set instead of guessing: a plan that has not seen the loader cannot say
+   * which calls survived, and the Update tab uses this to ask for the one file
+   * that answers it.
+   */
+  needsLoaderApi?: LoaderApiAsk
+  /** Set once the target's API has been scanned and the calls checked against it. */
+  apiChecked?: LoaderApiFindings
+}
+
+/** What to download, and why the plan needs it. */
+export interface LoaderApiAsk {
+  loader: Loader
+  mcVersion: string
+  /** What to call the file in the picker and the message. */
+  label: string
+  why: string
 }
 
 export interface PortStep {
@@ -427,7 +448,7 @@ export function apiNotesFor(
   return out
 }
 
-export function planPort(dir: string, target: { loader: Loader; mcVersion: string }): PortPlan {
+export function planPort(dir: string, target: { loader: Loader; mcVersion: string }, opts: { apiDir?: string } = {}): PortPlan {
   const from = detectProject(dir)
   const era = resolveEra(target.loader, target.mcVersion)
   // resolveEra() falls back to the loader's newest era so a brand-new Minecraft
@@ -444,6 +465,8 @@ export function planPort(dir: string, target: { loader: Loader; mcVersion: strin
   const blockers: string[] = []
   const automatic: string[] = []
   const manual: PortStep[] = []
+  let needsLoaderApi: LoaderApiAsk | undefined
+  let apiChecked: LoaderApiFindings | undefined
 
   if (!eraCovers) {
     blockers.push(
@@ -502,6 +525,78 @@ export function planPort(dir: string, target: { loader: Loader; mcVersion: strin
       })
     }
     manual.push(...apiNotesFor(from.mcVersion, target.mcVersion, from.loader, target.loader))
+
+    /*
+     * The loader's own API, checked rather than described.
+     *
+     * The notes above are a table written by hand; this is the mod's actual
+     * calls measured against what the target build really contains. It only
+     * runs when there is an index for that build — without one the plan says
+     * what it is missing instead of inventing an answer.
+     */
+    const scan = scanApiCalls(path.join(dir, from.sourceRoot))
+    const usesLoader = scan.imports.length > 0 || scan.calls.some((c) => !!c.fqn)
+    if (usesLoader) {
+      const index = readLoaderApi(target.loader, target.mcVersion, opts.apiDir)
+      if (!index) {
+        const count = scan.imports.length
+        needsLoaderApi = {
+          loader: target.loader,
+          mcVersion: target.mcVersion,
+          label: `${target.loader} ${target.mcVersion}`,
+          why:
+            count > 0
+              ? `This project imports ${count} loader API ${count === 1 ? 'class' : 'classes'} and calls into them. ` +
+                `Scanning the ${target.loader} ${target.mcVersion} build says which of those calls still exist there; ` +
+                'without it this plan can only describe the era, not this mod.'
+              : 'This project calls loader APIs written out in full. Scanning the target build says which of those calls still exist.'
+        }
+      } else {
+        const check = checkApiCalls(scan, index)
+        const renamed = findRenames(
+          from.mcVersion && from.loader === target.loader ? readLoaderApi(from.loader, from.mcVersion, opts.apiDir) : null,
+          index
+        )
+        const findings: LoaderApiFindings = {
+          source: index.source,
+          classes: Object.keys(index.classes).length,
+          checked: check.checked,
+          missingClasses: check.missingClasses,
+          missingMembers: check.missingMembers,
+          renamed
+        }
+        apiChecked = findings
+        const broken = check.missingClasses.length + check.missingMembers.length
+        if (broken > 0 || renamed.length > 0) {
+          const shown = [
+            ...check.missingClasses.slice(0, 8).map((c) => `${c} — no such class`),
+            ...check.missingMembers.slice(0, 8).map((m) => `${m.cls}.${m.member}() — not on that class`),
+            ...renamed.slice(0, 6).map((r) => `${r.from} → ${r.to}`)
+          ]
+          const more = broken + renamed.length - shown.length
+          manual.push({
+            kind: 'api',
+            title:
+              `${broken} loader API ${broken === 1 ? 'call' : 'calls'} ${target.loader} ${target.mcVersion} does not have` +
+              (renamed.length ? `, ${renamed.length} class(es) renamed` : ''),
+            detail:
+              `Checked against ${findings.source} (${findings.classes} public classes). ` +
+              (shown.length ? shown.join('; ') + (more > 0 ? `; and ${more} more` : '') + '. ' : '') +
+              'Each one is an integration point that has to be rewritten rather than renamed — work through them in MIGRATION.md.'
+          })
+        } else if (check.checked > 0) {
+          manual.push({
+            kind: 'mechanical',
+            title: 'Loader API calls all still exist',
+            detail:
+              `All ${check.checked} loader API calls in the sources were found in ${findings.source}, so no integration ` +
+              'point was removed by this step. Re-check anything the compiler still rejects.'
+          })
+        }
+      }
+    }
+
+
     if (!manual.some((m) => m.kind === 'api')) {
       manual.push({
         kind: 'api',
@@ -526,7 +621,7 @@ export function planPort(dir: string, target: { loader: Loader; mcVersion: strin
       `${majorJump ? `, a jump of several generations` : ''}. The build script and metadata are regenerated; ` +
       `${manual.filter((m) => m.kind === 'api').length} API-level changes need real edits, not search-and-replace.`
 
-  return { from, target, alreadyTarget, majorJump, java, automatic, manual, blockers, preserve, summary }
+  return { from, target, alreadyTarget, majorJump, java, automatic, manual, blockers, preserve, summary, needsLoaderApi, apiChecked }
 }
 
 /** The migration report written into the project root. */

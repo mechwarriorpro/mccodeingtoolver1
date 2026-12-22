@@ -476,6 +476,21 @@ export interface PortPlan {
   /** What must not change — gameplay, GUI, assets, identity. */
   preserve: string[]
   summary: string
+  /**
+   * The target loader's API, when the mod uses loader APIs and this machine has
+   * no index for that build yet — the Update tab turns this into a request for
+   * the one file that answers it.
+   */
+  needsLoaderApi?: { loader: Loader; mcVersion: string; label: string; why: string }
+  /** Set once that file has been scanned and the mod's calls checked against it. */
+  apiChecked?: {
+    source: string
+    classes: number
+    checked: number
+    missingClasses: string[]
+    missingMembers: { cls: string; member: string }[]
+    renamed: { from: string; to: string }[]
+  }
 }
 
 export interface ForkInfo {
@@ -913,6 +928,17 @@ export interface McfApi {
     detect: (dir: string) => Promise<{ ok: boolean; project?: DetectedProject; error?: string }>
     plan: (opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => Promise<{ ok: boolean; plan?: PortPlan; error?: string }>
     report: (opts: { dir: string; loader: Loader; mcVersion: string; fromMcVersion?: string }) => Promise<{ ok: boolean; text?: string; error?: string }>
+    /**
+     * Scan a loader jar or zip the user picked into an API index for one
+     * Minecraft version, so a plan can check the mod's calls against it.
+     */
+    scanLoaderApi: (opts: { file: string; loader: Loader; mcVersion: string }) => Promise<{
+      ok: boolean
+      error?: string
+      classes?: number
+      path?: string
+      status?: { available: boolean; path?: string; classes?: number; source?: string }
+    }>
     convert: (opts: {
       sourceDir: string
       targetDir: string

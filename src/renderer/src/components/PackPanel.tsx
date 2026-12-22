@@ -115,6 +115,10 @@ export default function PackPanel({ onToast }: Props): JSX.Element {
     try {
       const res = await api.pack.updates({ dir: scan.dir })
       if (!res.ok) {
+        // The list on screen belongs to the previous check; leaving it up after
+        // a failed one shows the old answer as if it were this one's.
+        setUpdates([])
+        setChecked(false)
         setError(res.error ?? 'Could not check for updates.')
         return
       }
@@ -139,13 +143,14 @@ export default function PackPanel({ onToast }: Props): JSX.Element {
     if (!scan) return
     const [jar] = await api.dialog.pickFiles({
       title: 'Choose the mod jar you are updating to',
-      filters: [{ name: 'Mod jar', extensions: ['jar'] }]
+      filters: [{ name: 'Mod jar or zip', extensions: ['jar', 'zip'] }]
     })
     if (!jar) return
     setBusy(true)
     setError('')
     setApplied([])
     try {
+      setModPlan(null)
       const res = await api.pack.updatePlan({ dir: scan.dir, incomingJar: jar })
       if (!res.ok || !res.preview) {
         onToast(res.error ?? 'Could not read that jar.', 'err')
@@ -270,10 +275,11 @@ export default function PackPanel({ onToast }: Props): JSX.Element {
    */
   async function previewPicked(): Promise<void> {
     if (!scan) return
-    const [jar] = await api.dialog.pickFiles({ title: 'Choose the mod jar you want to put in this pack', filters: [{ name: 'Mod jar', extensions: ['jar'] }] })
+    const [jar] = await api.dialog.pickFiles({ title: 'Choose the mod jar you want to put in this pack', filters: [{ name: 'Mod jar or zip', extensions: ['jar', 'zip'] }] })
     if (!jar) return
     setBusy(true)
     try {
+      setPlan(null)
       const res = await api.pack.preview({ dir: scan.dir, jar })
       if (!res.ok || !res.plan) {
         onToast(res.error ?? 'Could not read that jar.', 'err')

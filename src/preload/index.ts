@@ -151,7 +151,8 @@ const api = {
     detect: (dir: string) => ipcRenderer.invoke('port:detect', dir),
     plan: (opts: unknown) => ipcRenderer.invoke('port:plan', opts),
     report: (opts: unknown) => ipcRenderer.invoke('port:report', opts),
-    convert: (opts: unknown) => ipcRenderer.invoke('port:convert', opts)
+    convert: (opts: unknown) => ipcRenderer.invoke('port:convert', opts),
+    scanLoaderApi: (opts: unknown) => ipcRenderer.invoke('port:scanLoaderApi', opts)
   },
 
   versions: {

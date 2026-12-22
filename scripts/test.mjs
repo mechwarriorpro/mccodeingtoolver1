@@ -46,6 +46,7 @@ const sources = [
   'src/main/mod/update-plan.ts',
   'src/main/updater-logic.ts',
   'src/main/mod/port.ts',
+  'src/main/mod/loaderapi.ts',
   'src/main/mod/jarport.ts',
   'src/main/mod/blockvariants.ts',
   'src/main/mod/packport.ts',

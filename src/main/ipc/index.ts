@@ -124,6 +124,7 @@ import {
   touchFork
 } from '../mod/fork'
 import { convertProject, detectProject, migrationReport, planPort } from '../mod/port'
+import { indexLoaderFile, loaderApiStatus } from '../mod/loaderapi'
 import { detectJarProject, isJarPath, prepareJarProject } from '../mod/jarport'
 import { detectLoader, detectMcVersion } from '../agent/engine'
 import { readProps } from '../mod/props'
@@ -739,7 +740,7 @@ export function registerIpc(): void {
     const picked = await dialog.showOpenDialog(win, {
       title: 'Pick a mod jar to decompile',
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Mod jars', extensions: ['jar'] }]
+      filters: [{ name: 'Mod jars or zips', extensions: ['jar', 'zip'] }]
     })
     if (picked.canceled || !picked.filePaths.length) return { ok: false, error: 'cancelled' }
     const added: ReferenceModUi[] = []
@@ -1506,7 +1507,7 @@ export function registerIpc(): void {
       if (isJarPath(dir)) return { ok: true, project: detectJarProject(dir) }
       // A jar path that is not a jar is a typo, not a project: saying so beats
       // "no build files found", which reads as if the folder were the problem.
-      if (/\.jar$/i.test(dir) && !fs.existsSync(dir)) {
+      if (/\.(jar|zip)$/i.test(dir) && !fs.existsSync(dir)) {
         return { ok: false, error: `There is no jar at ${dir}.` }
       }
       return { ok: true, project: detectProject(dir) }
@@ -1552,6 +1553,24 @@ export function registerIpc(): void {
         ok: true,
         text: migrationReport(planPort(source.dir, { loader: opts.loader, mcVersion: opts.mcVersion }), new Date(), undefined, origin)
       }
+    } catch (e) {
+      return { ok: false, error: (e as Error).message }
+    }
+  })
+
+  /**
+   * Scan a loader file the user picked into an API index for one version.
+   *
+   * The Update tab asks for this file when a plan needs the target loader's
+   * API and there is no index for it. Nothing is fetched here: the download is
+   * the user's, from the loader's own site, and this only reads what they chose.
+   */
+  ipcMain.handle('port:scanLoaderApi', (_e, opts: { file: string; loader: Loader; mcVersion: string }) => {
+    try {
+      if (!opts?.file || !opts.loader || !opts.mcVersion) return { ok: false, error: 'A loader file, loader and version are all needed.' }
+      const res = indexLoaderFile({ file: opts.file, loader: opts.loader, mcVersion: opts.mcVersion })
+      if (!res.ok) return { ok: false, error: res.error }
+      return { ok: true, classes: res.classes, path: res.path, status: loaderApiStatus(opts.loader, opts.mcVersion) }
     } catch (e) {
       return { ok: false, error: (e as Error).message }
     }

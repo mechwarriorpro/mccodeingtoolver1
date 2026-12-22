@@ -791,6 +791,23 @@ build script asking for a newer Java than the declared Minecraft version needs �
 detection panel and in `MIGRATION.md`, and copies the sources exactly as they are, so the report
 never pretends a one-ended project is a clean two-ended port.
 
+**It checks your calls against the loader's own API — and asks for the loader
+when it does not have it.** The era notes above are a table written by hand.
+What the plan can also do is read the loader classes your sources actually use
+and measure them against the target build. When this machine has no index for
+that build yet, the plan comes back with **Loader API needed — neoforge 1.21.1**
+and a button: fetch that loader's jar from its own site, pick it here, and it is
+scanned once for its public classes and remembered, so the next port to the same
+version does not ask again. Nothing is downloaded automatically. What comes back
+is concrete — *"1 loader API call neoforge 1.21.1 does not have:
+net.minecraftforge.event.entity.player.PlayerEvent — no such class"* — rather
+than "APIs changed, good luck". A project that calls no loader API at all is
+never asked for one.
+
+**`.jar` and `.zip` are the same thing here.** The jar picker in the Update
+tab accepts both, as do the Pack tab and reference mods: a 1.2.5 pack ships most
+of its mods as `.zip`, and they are the same archive.
+
 **Nothing is destroyed.** The original folder is never written to. A `backup-…`
 copy is made inside it first, and the new project goes in a folder of its own —
 a half-migrated mod is the last thing you want to be holding the only copy of.
@@ -896,6 +913,38 @@ own metadata, your configs and your worlds. `bin/libraries`, `bin/assets` and
 `bin/natives` left behind by an old in-place pack are listed with their size and
 left alone — which of them is load-bearing differs between launchers, and
 deleting a folder from someone's working pack on a guess is not this tool's call.
+
+### Compact and optimise
+
+**Compact and optimise** is for a pack running hundreds of mods, where the cost
+is measured in copy time and in how many files a backup is. It does three
+things, in this order:
+
+1. **Backs the whole pack up first**, into a `.backup-<timestamp>` folder
+   beside it, with a `BACKUP.json` recording what was copied. Nothing is
+   touched until that copy exists.
+2. **Optimises every jar on the way in** — junk entries dropped (`.DS_Store`,
+   `__MACOSX`, signature files, `META-INF/maven`), entries stored uncompressed
+   deflated, and byte-identical duplicates kept once. An entry the author
+   already deflated is kept exactly as they wrote it, so a jar never grows.
+3. **Puts all of them into one file**: `mods/000-compact.jar`, a jar-in-jar
+   container holding every mod, verified by reading it back before the loose
+   files are removed.
+
+**Restore puts it back byte for byte** — out of the backup, so the jars come
+back as they were, not as a re-zipped version of them. If the backup folder has
+been deleted, the copies inside the container are written back instead: same
+entries, same contents, optimised bytes.
+
+While a pack is compacted its mods are listed as `000-compact.jar!modb.jar`.
+The plan says so once at the top, and replacing or porting an individual mod is
+refused with *"Restore it before replacing individual mods"* rather than
+writing to a path with a `!` in it.
+
+**One honest limitation.** Jar-in-jar arrived with Forge 1.18.2. Compacting a
+1.2.5 or 1.7.10 pack still works and still saves the space, but the plan warns
+that its current launcher will no longer read the mods — the warning is there
+before the pack changes, not after it will not start.
 
 ### The toolchain rules behind it
 
