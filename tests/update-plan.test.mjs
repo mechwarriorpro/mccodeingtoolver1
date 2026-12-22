@@ -107,6 +107,11 @@ check('the plan always states what must be preserved, in concrete terms', () => 
   assert.match(text, /[Ee]very feature/)
   assert.match(text, /mod id/i)
   assert.match(text, /reformat/i, 'formatting churn is a real way to lose a diff')
+  // The three things an update actually loses, named rather than implied.
+  assert.match(text, /gameplay/i, 'gameplay has to be named')
+  assert.match(text, /GUI/i, 'GUI has to be named')
+  assert.match(text, /assets/i, 'assets have to be named')
+  assert.match(text, /hooks and compatibility/i, 'the allowed scope of change has to be named')
 })
 
 check('an already-current project is not given busywork', () => {

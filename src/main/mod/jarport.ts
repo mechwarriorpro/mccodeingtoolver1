@@ -41,7 +41,12 @@ import type { Loader } from '../versions/catalog'
 
 /** True when `p` names an existing regular file with a `.jar` extension. */
 export function isJarPath(p: string): boolean {
-  if (!p || !/\.jar$/i.test(p)) return false
+  /*
+   * `.zip` as well as `.jar`. They are the same archive, and a 1.2.5 Technic
+   * pack ships 28 of its 31 mods as `.zip` — refusing them made every mod in
+   * such a pack unportable with "That is not a jar file".
+   */
+  if (!p || !/\.(jar|zip)$/i.test(p)) return false
   try {
     return fs.statSync(p).isFile()
   } catch {

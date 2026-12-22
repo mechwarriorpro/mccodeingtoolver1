@@ -427,9 +427,12 @@ export function planUpdate(opts: {
   }
 
   const preserve = [
-    'Every feature, block, item, entity, recipe, texture, model, sound and config that exists today. This is an update, not a redesign.',
+    'Every feature that exists today — gameplay first: blocks, items, entities, recipes, drops, mob behaviour, worldgen, progression and every config default. This is an update, not a redesign.',
+    'Every GUI feature: screens, menus, containers, HUD elements, key binds and their layout — the code that draws them is off-limits unless a boundary named above deleted the call it makes.',
+    'All assets — textures, models, blockstates, sounds, language files and data — carried across byte for byte. Nothing is regenerated to look tidier.',
     'The mod id, package root, class names, registration order and config keys — worlds and existing saves depend on them.',
     'Public method signatures on your own classes where they do not have to change, so add-on integrations do not break.',
+    'Change only the hooks and compatibility points a crossed boundary actually removed: event handlers, registration calls, loader integration and the build file. Code that still compiles is code with no reason to be opened.',
     'Comments, javadoc and formatting outside the lines being edited. Do not reformat a file to fix one import.'
   ]
 

@@ -375,7 +375,8 @@ export async function decompileJar(jarPath: string, destDir: string, opts: Decom
     })
     lastCode = res.code
     lastOutput = `${res.stderr || ''}${res.stdout || ''}`
-    javaFiles = countJava(destDir)
+    // Some decompilers hand back a jar of .java files rather than the files.
+    javaFiles = countJava(destDir) || unpackPackedSources(destDir)
     if (javaFiles) break
     if (attempts.length > 1) push('[decompile] that produced no sources; trying the other CLI shape')
   }
@@ -449,6 +450,56 @@ export function translateDecompilerError(output: string, javaPath: string): stri
     `(class file ${supported}) and the decompiler jar is ${nameOf(wanted)} (class file ${wanted}). ` +
     'Set a JDK 17+ in Settings → Model → Java, or leave it empty so the app finds one.'
   )
+}
+
+/**
+ * Fernflower and the forks of it (Vineflower, ForgeFlower, Quiltflower) write
+ * `<destination>/<source-name>` as a **jar of .java files** when the source is a
+ * jar, instead of a folder of them. Everywhere downstream counts loose `.java`
+ * files, so a decompiler that packs its output looks exactly like one that
+ * produced nothing at all.
+ *
+ * Unpack it. A decompiler that already writes loose files leaves nothing to do.
+ */
+export function unpackPackedSources(destDir: string): number {
+  let names: string[]
+  try {
+    names = fs.readdirSync(destDir)
+  } catch {
+    return 0
+  }
+  const root = path.resolve(destDir)
+  let unpacked = 0
+  for (const name of names) {
+    if (!/\.(jar|zip)$/i.test(name)) continue
+    const file = path.join(destDir, name)
+    let zip: AdmZip
+    try {
+      zip = new AdmZip(file)
+    } catch {
+      continue
+    }
+    let fromThisArchive = 0
+    for (const entry of zip.getEntries()) {
+      if (entry.isDirectory) continue
+      const rel = entry.entryName.replace(/\\/g, '/')
+      if (!rel.endsWith('.java')) continue
+      const target = path.resolve(destDir, rel)
+      // Never unpack outside the destination, whatever the archive claims.
+      if (!target.startsWith(root + path.sep)) continue
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, entry.getData())
+      fromThisArchive++
+    }
+    if (fromThisArchive) {
+      unpacked += fromThisArchive
+      // The jar is the decompiler's way of saying "here are your sources"; once
+      // they are files, leaving it behind would make the folder look like two
+      // copies of the mod.
+      fs.rmSync(file, { force: true })
+    }
+  }
+  return unpacked
 }
 
 export function countJava(dir: string): number {

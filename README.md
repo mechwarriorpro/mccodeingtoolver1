@@ -742,6 +742,31 @@ moment you start.
 - Writes `MIGRATION.md` into the new project listing every remaining change, and
   `.agent/port.json` so the agent knows where the project came from.
 
+**What must not change is written down, not assumed.** Every plan carries a
+preservation contract: gameplay, GUI, assets, the mod id, public signatures,
+formatting. You read it in the plan, it is written into `MIGRATION.md`, and it is
+repeated in `.agent/port.json` — so the agent working through the port is held to
+the same list you were. The allowed scope of change is stated in one line: *the
+hooks and compatibility points a crossed boundary genuinely removed* — event
+handlers, registration calls, loader integration, the build file. Code that still
+compiles is code with no reason to be opened.
+
+**Include new block variants** is on by default, and it is the one asset file the
+two eras genuinely disagree about. A blockstate written for 1.12 uses `normal` and
+`inventory` keys; 1.13+ looks up `""`, and the item form of a block has to be its
+own file under `models/item/`. Carried across untouched, such a block places with
+**no texture** and the game says nothing about it. With the option on, each
+`blockstates/*.json` is rewritten into the keys the target reads and the item
+model is written from the old `inventory` key — while models, textures, property
+keys (`facing=north`) and block names are left exactly as they were. Untick it if
+you already know your blockstates are in the right shape.
+
+**Resources that did not come across are named.** After the copy, the source's
+resource list is compared against the new project's, and anything missing is
+listed in `MIGRATION.md` and shown in the result. Files the port deliberately
+leaves out (`mcmod.info`, `mods.toml`) are not on that list — only genuine losses
+are, which is what makes it worth reading.
+
 **What it will not pretend to do**
 
 A version jump is not a rename. Going from 1.12.2 to 1.21.1 crosses five distinct
@@ -829,6 +854,48 @@ screen. Then it either replaces the old copy of that mod or is added as new.
 Only `required` dependencies count. A pack that lists JEI as optional works
 without it, and `minecraft`, `neoforge`, `forge` and `fabricloader` are never
 offered as downloads — the loader is not a mod you fetch.
+
+### Update the whole pack
+
+**Update the whole pack** takes the pack folder — not just its `mods/` — and
+moves every file that has to change to the version you pick, except the game
+itself. It reads what the pack runs today from `bin/version`, falling back to the
+loader jar and, on an old pack, its own `bin/assets` index, then resolves every
+mod against the target.
+
+**The plan comes first; the convert is one click.** Choose the Minecraft version,
+the loader and its build, press **Work out the update**, and read what it found:
+every jar with the version it has and the version it would become, every launcher
+file that changes, the loader jar, and the mods that have no build for the target.
+Untick anything you disagree with, then press **Convert** once. It backs up,
+downloads every jar before any of them is swapped, replaces the loader jar with a
+verified installer, and rewrites `bin/version` last — so a pack that cannot fetch
+a mod is never left pointing at a version it does not run.
+
+**Mods with no build for the target are ported, not dropped.** That used to be
+the one gap: a 1.7.10-only mod was listed and left behind, so the pack came out
+of the update missing exactly the mods that made it the pack. Each one now has
+three choices, and the default is to port it:
+
+| Choice | What happens |
+|---|---|
+| **Port it to the target version** (default) | Decompiled with Vineflower, ported to the target version and loader, built, and installed over the original file under its own name. |
+| **Leave it as it is** | Stays on disk untouched. It will not load on the new version, but nothing is lost. |
+| **Remove it** | Deleted — the only way this update removes anything, and only after the backup. |
+
+Porting runs after the swap on that same click, and streams its progress
+(decompile → port → build → install), because each mod is a decompiler run plus a
+Gradle build and the run is measured in minutes. A mod that fails to compile
+stays in `mods/` exactly as it was, is named in the result with the stage it
+failed at, and keeps the project it generated under `<pack>/.ported/` so you can
+open it and finish by hand. That folder is invisible to the pack survey, so no
+later update rewrites it.
+
+**What is never touched.** The Minecraft jar, `bin/version.json`, the launcher's
+own metadata, your configs and your worlds. `bin/libraries`, `bin/assets` and
+`bin/natives` left behind by an old in-place pack are listed with their size and
+left alone — which of them is load-bearing differs between launchers, and
+deleting a folder from someone's working pack on a guess is not this tool's call.
 
 ### The toolchain rules behind it
 

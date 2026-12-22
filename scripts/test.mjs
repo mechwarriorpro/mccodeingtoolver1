@@ -47,6 +47,8 @@ const sources = [
   'src/main/updater-logic.ts',
   'src/main/mod/port.ts',
   'src/main/mod/jarport.ts',
+  'src/main/mod/blockvariants.ts',
+  'src/main/mod/packport.ts',
   'src/main/diag.ts',
   'src/main/agent/autoswitch.ts',
   'src/main/agent/modes.ts',

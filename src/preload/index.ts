@@ -201,8 +201,16 @@ const api = {
   /** A modpack's mods folder: scan it, then update from it. */
   pack: {
     version: (dir: string) => ipcRenderer.invoke('pack:version', dir),
+    /** Back the pack up, optimise every mod, and put them all in one file. */
+    compact: (opts: unknown) => ipcRenderer.invoke('pack:compact', opts),
+    /** Put a compacted pack's mods back as individual files. */
+    restore: (dir: string) => ipcRenderer.invoke('pack:restore', dir),
+    /** Whether this pack is compacted, and how many mods it holds. */
+    compactState: (dir: string) => ipcRenderer.invoke('pack:compactState', dir),
     wholePlan: (opts: unknown) => ipcRenderer.invoke('pack:wholePlan', opts),
     applyWhole: (opts: unknown) => ipcRenderer.invoke('pack:applyWhole', opts),
+    /** Port the mods with no build for the target and put the jars back. */
+    portMissing: (opts: unknown) => ipcRenderer.invoke('pack:portMissing', opts),
     /** Compare two packs and plan bringing the source's mods into the target. */
     compare: (opts: { from: string; to: string }) => ipcRenderer.invoke('pack:compare', opts),
     /** Copy the chosen jars from the source pack into the target. */
@@ -312,6 +320,8 @@ const api = {
     onGithubDeviceTick: (cb: (p: unknown) => void) => on('github:device-tick', cb),
     onRefLine: (cb: (p: unknown) => void) => on('ref:line', cb),
     onRefListChanged: (cb: () => void) => on('ref:list-changed', cb),
+    onPackPortLine: (cb: (p: unknown) => void) => on('pack:port:line', cb),
+    onPackPortDone: (cb: (p: unknown) => void) => on('pack:port:done', cb),
     onUpdateState: (cb: (p: unknown) => void) => on('update:state', cb),
     onForkListChanged: (cb: () => void) => on('fork:list-changed', cb),
     onClipStarted: (cb: (p: { maxMs: number }) => void) => on('clip:started', cb),

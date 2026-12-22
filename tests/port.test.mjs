@@ -484,6 +484,130 @@ check('backing up does not recurse into an earlier backup', () => {
   assert.equal(inside.length, 0, 'nested backup found')
 })
 
+console.log('\nwhat must not change')
+
+check('the plan states a preservation contract, not a vague hope', () => {
+  const plan = port.planPort(fixture('p1', FORGE_112), { loader: 'neoforge', mcVersion: '1.21.1' })
+  assert.ok(Array.isArray(plan.preserve) && plan.preserve.length >= 5)
+  const text = plan.preserve.join(' ')
+  assert.match(text, /gameplay/i, 'gameplay has to be named')
+  assert.match(text, /GUI/i, 'GUI has to be named')
+  assert.match(text, /assets/i, 'assets have to be named')
+  assert.match(text, /hooks and compatibility/i, 'the allowed scope of change has to be named')
+})
+
+check('MIGRATION.md carries the contract, so the agent is held to it', () => {
+  const src = fixture('p2', FORGE_112)
+  const target = path.join(root, 'preserve-out')
+  const r = port.convertProject({ sourceDir: src, targetDir: target, target: { loader: 'neoforge', mcVersion: '1.21.1' }, backup: false })
+  assert.equal(r.ok, true, r.error)
+  const text = fs.readFileSync(path.join(target, 'MIGRATION.md'), 'utf8')
+  assert.match(text, /## What must not change/)
+  assert.match(text, /GUI/)
+  assert.match(text, /hooks and compatibility/)
+})
+
+check('.agent/port.json repeats the contract for the agent', () => {
+  const target = path.join(root, 'preserve-note')
+  const r = port.convertProject({
+    sourceDir: fixture('p3', FORGE_112),
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false
+  })
+  assert.equal(r.ok, true, r.error)
+  const note = JSON.parse(fs.readFileSync(path.join(target, '.agent', 'port.json'), 'utf8'))
+  assert.ok(Array.isArray(note.preserve) && note.preserve.length >= 5)
+})
+
+console.log('\nblock variants')
+
+const LEGACY_BLOCKSTATE = JSON.stringify({ variants: { normal: { model: 'icbm:block/silo' }, inventory: { model: 'icbm:item/silo' } } })
+
+function withBlockstate(label) {
+  const dir = fixture(label, FORGE_112)
+  write(dir, { 'src/main/resources/assets/icbm/blockstates/silo.json': LEGACY_BLOCKSTATE })
+  return dir
+}
+
+check('with the option on, a 1.12 blockstate comes out in 1.21.1 keys', () => {
+  const target = path.join(root, 'variants-out')
+  const r = port.convertProject({
+    sourceDir: withBlockstate('v1'),
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false,
+    blockVariants: true
+  })
+  assert.equal(r.ok, true, r.error)
+  const out = JSON.parse(fs.readFileSync(path.join(target, 'src/main/resources/assets/icbm/blockstates/silo.json'), 'utf8'))
+  assert.ok(out.variants[''], 'no "" variant')
+  assert.equal(out.variants.normal, undefined, 'legacy normal key survived')
+  assert.equal(out.variants[''].model, 'icbm:block/silo', 'the model reference was changed')
+  assert.equal(r.blockVariants.changed, 1, `changed ${r.blockVariants.changed}`)
+})
+
+check('the item model the old inventory key pointed at is written', () => {
+  const target = path.join(root, 'variants-out')
+  const item = path.join(target, 'src/main/resources/assets/icbm/models/item/silo.json')
+  assert.ok(fs.existsSync(item), 'no item model written')
+  assert.equal(JSON.parse(fs.readFileSync(item, 'utf8')).parent, 'icbm:item/silo')
+})
+
+check('the migration report says what the option did', () => {
+  const text = fs.readFileSync(path.join(root, 'variants-out', 'MIGRATION.md'), 'utf8')
+  assert.match(text, /Block variants: /)
+  assert.match(text, /blockstate file\(s\) rewritten/)
+})
+
+check('with the option off, the blockstate is carried across byte for byte', () => {
+  const target = path.join(root, 'variants-off')
+  const r = port.convertProject({
+    sourceDir: withBlockstate('v2'),
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false
+  })
+  assert.equal(r.ok, true, r.error)
+  assert.equal(r.blockVariants, undefined, 'the pass ran without being asked for')
+  assert.equal(
+    fs.readFileSync(path.join(target, 'src/main/resources/assets/icbm/blockstates/silo.json'), 'utf8').trim(),
+    LEGACY_BLOCKSTATE.trim(),
+    'the file was rewritten anyway'
+  )
+  assert.ok(!fs.existsSync(path.join(target, 'src/main/resources/assets/icbm/models/item/silo.json')))
+})
+
+console.log('\nresources that did not come across')
+
+check('a resource the source had and the target does not is named', () => {
+  const src = fixture('m1', FORGE_112)
+  write(src, { 'src/main/resources/assets/icbm/textures/item/a.png': 'png', 'src/main/resources/assets/icbm/textures/item/b.png': 'png' })
+  const dst = path.join(root, 'missing-out')
+  write(dst, { 'src/main/resources/assets/icbm/textures/item/a.png': 'png' })
+  const missing = port.findMissingResources(path.join(src, 'src/main/resources'), path.join(dst, 'src/main/resources'))
+  assert.deepEqual(missing, ['assets/icbm/textures/item/b.png'], JSON.stringify(missing))
+})
+
+check('metadata the port deliberately drops is not reported as missing', () => {
+  const src = fixture('m2', FORGE_112)
+  const dst = fixture('m3', FORGE_112)
+  const missing = port.findMissingResources(path.join(src, 'src/main/resources'), path.join(dst, 'src/main/resources'))
+  assert.deepEqual(missing, [], JSON.stringify(missing))
+})
+
+check('a clean port reports no losses', () => {
+  const target = path.join(root, 'missing-clean')
+  const r = port.convertProject({
+    sourceDir: fixture('m4', FORGE_112),
+    targetDir: target,
+    target: { loader: 'neoforge', mcVersion: '1.21.1' },
+    backup: false
+  })
+  assert.equal(r.ok, true, r.error)
+  assert.deepEqual(r.missingResources, [], JSON.stringify(r.missingResources))
+})
+
 fs.rmSync(root, { recursive: true, force: true })
 
 if (process.exitCode) {

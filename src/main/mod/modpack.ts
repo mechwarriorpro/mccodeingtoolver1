@@ -63,6 +63,13 @@ export interface PackMod {
   inferred?: boolean
   /** How much the file name is trusted, when it is used at all. */
   confidence?: 'likely' | 'weak'
+  /**
+   * Set when the mod is packed inside `000-compact.jar`: the path of the
+   * nested jar within that container. `path` still points at the container,
+   * because that is the file on disk; anything that reads or replaces the
+   * bytes has to know it is one entry out of many.
+   */
+  entry?: string
 }
 
 export interface MissingDependency {
@@ -134,11 +141,58 @@ export function isPlatformId(id: string): boolean {
  * named .jar, a jar that fails to open). Those are reported as `unreadable` rather
  * than throwing, because a scan that dies on one bad file is useless.
  */
-export function readModJar(jarPath: string): PackMod {
-  const base: PackMod = { path: jarPath, file: path.basename(jarPath), loader: 'unknown', depends: [] }
+/**
+ * `mcmod.info` is hand-written and not always strict JSON.
+ *
+ * A description with a literal tab or newline inside it fails `JSON.parse`
+ * anywhere, and the catch below then reports the jar as having no metadata —
+ * which is how ChickenChunks, EnderStorage and Iron Chest all read as "unreadable"
+ * and dropped out of a 1.7.10 pack's update list. JSON has no structural control
+ * characters, so replacing every one with a space is lossless for parsing.
+ */
+function tolerateLegacyJson(text: string): string {
+  return text.replace(/[\u0000-\u001f]/g, ' ')
+}
+
+/**
+ * The nested jars a compacted pack's container holds, in metadata order.
+ *
+ * Returns `[]` for every ordinary jar, so a scan pays for this only on the
+ * one file it is actually about.
+ */
+export function nestedJarsIn(jarPath: string): string[] {
   let zip: AdmZip
   try {
     zip = new AdmZip(jarPath)
+  } catch {
+    return []
+  }
+  const meta = zip.getEntry('META-INF/jarjar/metadata.json')
+  if (!meta) return []
+  try {
+    const parsed = JSON.parse(meta.getData().toString('utf8')) as { jars?: { path?: unknown }[] }
+    if (!Array.isArray(parsed.jars)) return []
+    return parsed.jars.map((j) => j.path).filter((p): p is string => typeof p === 'string' && p.length > 0 && zip.getEntry(p) !== null)
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Read a mod's metadata — from a loose jar, or from one entry inside a
+ * compacted pack's container when `entry` is given.
+ */
+export function readModJar(jarPath: string, entry?: string): PackMod {
+  const base: PackMod = { path: jarPath, file: path.basename(jarPath), loader: 'unknown', depends: [], ...(entry ? { entry } : {}) }
+  let zip: AdmZip
+  try {
+    if (entry) {
+      const bytes = new AdmZip(jarPath).readFile(entry)
+      if (!bytes) return { ...base, unreadable: true }
+      zip = new AdmZip(bytes)
+    } else {
+      zip = new AdmZip(jarPath)
+    }
   } catch {
     return { ...base, unreadable: true }
   }
@@ -209,10 +263,13 @@ export function readModJar(jarPath: string): PackMod {
   const legacy = zip.getEntry('mcmod.info')
   if (legacy) {
     try {
-      const raw = JSON.parse(legacy.getData().toString('utf8')) as
+      const raw = JSON.parse(tolerateLegacyJson(legacy.getData().toString('utf8'))) as
         | { modid?: string; name?: string; version?: string; dependencies?: string[] }[]
-        | { modList: { modid?: string; name?: string; version?: string; dependencies?: string[] }[] }
-      const list = Array.isArray(raw) ? raw : (raw.modList ?? [])
+        | { modList?: { modid?: string; name?: string; version?: string; dependencies?: string[] }[]; modlist?: { modid?: string; name?: string; version?: string; dependencies?: string[] }[] }
+      // Both spellings are in the wild: `modList` from Forge, `modlist` from the
+      // older `modinfoversion: 2` shape. Reading only one made an OpenComputers
+      // jar read as having no metadata at all.
+      const list = Array.isArray(raw) ? raw : (raw.modList ?? raw.modlist ?? [])
       const first = list[0]
       if (first?.modid) {
         const depends: ModDependency[] = (first.dependencies ?? [])
@@ -413,6 +470,9 @@ function compareNumeric(a: number[], b: number[]): number {
  * `minecraft` dependency with a range like `[1.21.1,1.22)`, and the loader is
  * whatever metadata the jars carry. The most common answer across the folder is
  * the pack's, which is what an update has to be looked up against.
+ *
+ * Jars that declare nothing — most of a pre-1.13 pack — vote from their file
+ * name instead, marked as a guess everywhere it is shown.
  */
 export function packVersions(scan: PackScan): { mcVersion?: string; loader?: ModLoader } {
   const counts = new Map<string, number>()
@@ -426,6 +486,27 @@ export function packVersions(scan: PackScan): { mcVersion?: string; loader?: Mod
       const key = parts.length >= 3 ? `${parts[0]}.${parts[1]}.${parts[2]}` : `${parts[0]}.${parts[1]}`
       counts.set(key, (counts.get(key) ?? 0) + 1)
     }
+  }
+  /*
+   * Jars whose metadata could not be read still carry a version in the file
+   * name, and `scanModsFolder` keeps those as guesses. They vote too: a legacy
+   * pack declares no `minecraft` dependency anywhere — not one jar in a 1.6.4 or
+   * 1.7.10 pack did — so without these the pack's version came back empty and
+   * every port downstream had nothing to compare against.
+   */
+  const guesses = new Map<string, number>()
+  for (const guess of scan.inferred) {
+    if (!guess.mcVersion) continue
+    guesses.set(guess.mcVersion, (guesses.get(guess.mcVersion) ?? 0) + 1)
+  }
+  for (const [version, agreed] of guesses) {
+    /*
+     * One jar's file name is not a pack's version. `[1]industrialcraft-2-client_1.43.jar`
+     * made a real 1.2.5 Technic pack report "on 1.43" — that is IndustrialCraft's
+     * own version — and the port then compared against it. Two jars agreeing is
+     * the bar; a mod version that happens to look like a Minecraft version loses.
+     */
+    if (agreed >= 2) counts.set(version, (counts.get(version) ?? 0) + agreed)
   }
   const mcVersion = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0]
   const loader =
@@ -444,7 +525,9 @@ export function looksLikeModsFolder(dir: string): boolean {
     return false
   }
   try {
-    return fs.readdirSync(dir).some((f) => f.endsWith('.jar'))
+    // `.zip` as well: a 1.2.5 pack ships 28 of its 31 mods as `.zip`, and a
+    // folder of them is no less a mods folder than a folder of jars.
+    return fs.readdirSync(dir).some((f) => /\.(jar|zip)$/i.test(f))
   } catch {
     return false
   }
@@ -498,10 +581,35 @@ export function scanModsFolder(inputDir: string): PackScan {
         walk(full, depth + 1, shown)
         continue
       }
-      if (!/\.jar$/i.test(entry.name)) {
+      /*
+       * `.zip` as well as `.jar`. A 1.2.5 Technic pack ships 28 of its 31 mods
+       * as `.zip` — ModLoader-era packaging — and filtering on `.jar` alone put
+       * every one of them in `ignored`, which no plan ever reads: the pack looked
+       * like it had three mods. Both extensions are the same archive format.
+       */
+      if (!/\.(jar|zip)$/i.test(entry.name)) {
         // Counted, but not one by one: a pack folder holds dozens of configs,
         // and 200 names in a message is noise, not information.
         ignored.push(shown)
+        continue
+      }
+      /*
+       * A compacted pack: one file on disk holding every mod. Listing the
+       * container itself would make a 300-mod pack look like it has one mod,
+       * so the jars inside it are listed instead — each marked with the entry
+       * it came from, because `path` alone is the container for all of them.
+       */
+      const nested = nestedJarsIn(full)
+      if (nested.length) {
+        for (const inner of nested) {
+          const innerMod = readModJar(full, inner)
+          const label = `${shown}!${path.basename(inner)}`
+          if (innerMod.unreadable) {
+            unreadableJars.push(label)
+            continue
+          }
+          mods.push({ ...innerMod, file: label })
+        }
         continue
       }
       const mod = readModJar(full)
@@ -1109,7 +1217,13 @@ export function inferFromFileName(file: string): InferredIdentity | null {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
     if (isVersionish(token)) {
-      if (isMinecraftish(token) && mcIndex < 0) {
+      // An explicit `mc1.2.5` always beats a bare `1.3.1`, which may be the
+      // mod's own version. `GregsLighting-1.3.1-mc1.2.5-client.jar` is a 1.2.5
+      // mod at version 1.3.1 — reading it the other way round invents a
+      // Minecraft version the jar never shipped for.
+      const explicitMc = /^mc\d/i.test(token)
+      if (isMinecraftish(token) && (mcIndex < 0 || explicitMc)) {
+        if (mcIndex >= 0) versions.push(tokens[mcIndex])
         mcVersion = token.replace(/^mc/i, '')
         mcIndex = i
         continue

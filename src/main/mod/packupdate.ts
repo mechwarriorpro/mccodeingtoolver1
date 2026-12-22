@@ -339,6 +339,12 @@ export interface ModEntry {
   reason: string
   /** Chosen in the UI. Defaults to true for everything that has a target. */
   selected: boolean
+  /**
+   * Set when the mod is an entry inside `000-compact.jar`. `path` is then the
+   * container, and nothing can be replaced in place until the pack is
+   * restored — see `replaceJar` and `portModToTarget`.
+   */
+  entry?: string
 }
 
 export interface PackUpdatePlan {
@@ -346,6 +352,8 @@ export interface PackUpdatePlan {
   target: { mcVersion: string; family: LoaderFamily; loaderVersion: string }
   current: { mcVersion?: string; family?: LoaderFamily; loaderVersion?: string }
   mods: ModEntry[]
+  /** How many of `mods` live inside the compacted pack's container. */
+  packed: number
   /** Contents for the loader's own files, with the reason each changes. */
   loaderFiles: { rel: string; content: string; note: string; changed: boolean }[]
   /**
@@ -394,25 +402,41 @@ export function planPackUpdate(args: {
   current: { mcVersion?: string; family?: LoaderFamily; loaderVersion?: string }
   target: { mcVersion: string; family: LoaderFamily; loaderVersion: string }
   files: PackFileRole[]
-  mods: { file: string; path: string; modId?: string; version?: string; name?: string; resolution?: { found: boolean; incompatible?: boolean; target?: { version?: string; url?: string; name: string } } }[]
+  mods: {
+    file: string
+    path: string
+    modId?: string
+    version?: string
+    name?: string
+    /** Set when the mod lives inside a compacted pack's container. */
+    entry?: string
+    resolution?: { found: boolean; incompatible?: boolean; target?: { version?: string; url?: string; name: string } }
+  }[]
 }): PackUpdatePlan {
   const { root, target, current } = args
 
   const mods: ModEntry[] = []
   for (const m of args.mods) {
+    // A packed mod is named `container.jar!inner.jar`. The plan only needs to
+    // know *that* it is packed — every consumer refuses on truthiness — so the
+    // marker survives even when a caller did not carry `entry` through.
+    const packed = m.entry ?? (m.file.includes('!') ? m.file : undefined)
     const r = m.resolution
     if (!r) {
-      mods.push({ file: m.file, path: m.path, modId: m.modId, version: m.version, name: m.name, status: 'unidentified', reason: 'could not be identified, so its version for the target cannot be chosen', selected: false })
+      mods.push({ file: m.file, path: m.path,
+      entry: packed, modId: m.modId, version: m.version, name: m.name, status: 'unidentified', reason: 'could not be identified, so its version for the target cannot be chosen', selected: false })
       continue
     }
     if (!m.modId) {
-      mods.push({ file: m.file, path: m.path, version: m.version, name: m.name, status: 'unidentified', reason: 'no mod id in the jar or its name', selected: false })
+      mods.push({ file: m.file, path: m.path,
+      entry: packed, version: m.version, name: m.name, status: 'unidentified', reason: 'no mod id in the jar or its name', selected: false })
       continue
     }
     if (r.incompatible || (!r.found && r.target === undefined)) {
       mods.push({
         file: m.file,
         path: m.path,
+      entry: packed,
         modId: m.modId,
         version: m.version,
         name: m.name,
@@ -425,12 +449,14 @@ export function planPackUpdate(args: {
     }
     const same = r.target?.version && m.version && r.target.version === m.version
     if (same) {
-      mods.push({ file: m.file, path: m.path, modId: m.modId, version: m.version, name: m.name, target: r.target, status: 'keep', reason: `already the build for ${target.mcVersion} (${r.target?.version})`, selected: false })
+      mods.push({ file: m.file, path: m.path,
+      entry: packed, modId: m.modId, version: m.version, name: m.name, target: r.target, status: 'keep', reason: `already the build for ${target.mcVersion} (${r.target?.version})`, selected: false })
       continue
     }
     mods.push({
       file: m.file,
       path: m.path,
+      entry: packed,
       modId: m.modId,
       version: m.version,
       name: m.name,
@@ -569,7 +595,7 @@ export function planPackUpdate(args: {
        */
       summary.push(
         `**This is a port, not an update.** ${current.mcVersion} and ${target.mcVersion} are ${eras} loader generations apart: ` +
-          'the mods are largely different projects by now, their configs do not carry over, and a 1.7.10 world will not open in 1.21.1. ' +
+          `the mods are largely different projects by now, their configs do not carry over, and a ${current.mcVersion} world will not open in ${target.mcVersion}. ` +
           'Nothing here converts a world or a config — this replaces the mod jars and the loader so the target version starts.'
       )
     } else if (eras === 2) {
@@ -579,6 +605,17 @@ export function planPackUpdate(args: {
     } else if (fromVer && target.mcVersion && compareVersions(fromVer, target.mcVersion) > 0) {
       summary.push(`**This is a downgrade** (${current.mcVersion} → ${target.mcVersion}). Mod builds for older versions exist, but anything already configured for the newer one may not load.`)
     }
+  } else if (!current.mcVersion) {
+    /*
+     * Not "already on the target". A pack with no readable `bin/version` and no
+     * version in its assets is not on anything as far as this tool knows, and
+     * saying it is already on 1.21.1 had people close the window believing the
+     * work was done — on three real legacy packs, all three said exactly that.
+     */
+    summary.push(
+      `This pack does not say which Minecraft version it runs, so the move to ${target.mcVersion} cannot be measured from it. ` +
+        'The loader jar and its version files are still planned below; any mod that has to be ported will ask for the version it was built for.'
+    )
   } else {
     summary.push(`This pack is already on ${target.mcVersion}; the update brings its mods and loader files to the ${target.family} build you chose.`)
   }
@@ -600,10 +637,23 @@ export function planPackUpdate(args: {
   }
   if (missing.length) {
     summary.push(
-      `${missing.length} mod${missing.length === 1 ? '' : 's'} ha${missing.length === 1 ? 's' : 've'} no ${target.mcVersion} build. They are listed and left on your disk unless you tick them for removal — a pack update that silently deletes a mod is not an update.`
+      `${missing.length} mod${missing.length === 1 ? '' : 's'} ha${missing.length === 1 ? 's' : 've'} no ${target.mcVersion} build. ` +
+        'They are listed below and you decide each one: port it to the target version (decompiled, ported, built and put back), ' +
+        'leave it exactly as it is, or remove it. Nothing is deleted unless you ask for it, and the jar is backed up first.'
     )
   }
   if (unidentified.length) summary.push(`${unidentified.length} jar${unidentified.length === 1 ? '' : 's'} could not be identified and will be left alone.`)
+  /*
+   * Compacted packs list every mod they hold, but none of them can be swapped
+   * or ported while they live inside the container. Saying it once here is
+   * cheaper than a row of failures later.
+   */
+  const packed = mods.filter((m) => m.entry).length
+  if (packed) {
+    summary.push(
+      `**This pack is compacted** — ${packed} mod${packed === 1 ? ' is' : 's are'} inside \`000-compact.jar\`. Restore it to replace or port individual mods; the plan below still lists them so you can see what it holds.`
+    )
+  }
   const changing = loaderFiles.filter((l) => l.changed)
   summary.push(changing.length ? `${changing.length} loader file${changing.length === 1 ? '' : 's'} will be rewritten: ${changing.map((l) => l.rel).join(', ')}.` : 'The loader files already match the target.')
   if (loaderJar) {
@@ -625,6 +675,7 @@ export function planPackUpdate(args: {
     target,
     current,
     mods,
+    packed,
     loaderFiles,
     loaderJar,
     legacyLeftovers,
@@ -699,6 +750,14 @@ export function backUp(plan: PackUpdatePlan): { ok: boolean; dir?: string; copie
  */
 export function replaceJar(targetPath: string, downloaded: string): { ok: boolean; error?: string } {
   const dir = path.dirname(targetPath)
+  /*
+   * `container.jar!nested.jar` is how a mod inside a compacted pack is named
+   * in a plan. Writing it would create a file with a `!` in it beside the
+   * container, and delete nothing — the mod would silently stay old.
+   */
+  if (path.basename(targetPath).includes('!')) {
+    return { ok: false, error: `${path.basename(targetPath)} is packed inside a compacted pack — Restore it before replacing individual mods.` }
+  }
   const staging = path.join(dir, `.${path.basename(targetPath)}.incoming`)
   const previous = path.join(dir, `.${path.basename(targetPath)}.previous`)
   try {
@@ -787,7 +846,31 @@ function minecraftVersionFromAssets(root: string): string | undefined {
   return undefined
 }
 
-export function currentPackVersion(root: string): { mcVersion?: string; family: LoaderFamily; loaderVersion?: string } {
+/**
+ * What the pack runs today — with the user's own answer winning.
+ *
+ * `chosen` is for the packs where detection comes back empty: a legacy pack
+ * often has no `bin/version`, no asset that names a version, and no two jars
+ * whose file names agree, so nothing in it says 1.2.5. Every port then stops
+ * with "this jar does not declare which Minecraft version it was built for".
+ * What the user picks in the Update tab beats every guess below it, because
+ * they are the only one who knows.
+ */
+export function currentPackVersion(
+  root: string,
+  chosen?: { mcVersion?: string; family?: LoaderFamily }
+): { mcVersion?: string; family: LoaderFamily; loaderVersion?: string } {
+  const detected = detectPackVersion(root)
+  const toldMc = (chosen?.mcVersion ?? '').trim()
+  const toldFamily = chosen?.family && chosen.family !== 'unknown' ? chosen.family : undefined
+  if (!toldMc && !toldFamily) return detected
+  // A loader version read off `bin/version` belongs to the loader it names;
+  // overriding the loader leaves it meaningless.
+  const loaderVersion = toldFamily && toldFamily !== detected.family ? undefined : detected.loaderVersion
+  return { mcVersion: toldMc || detected.mcVersion, family: toldFamily ?? detected.family, loaderVersion }
+}
+
+function detectPackVersion(root: string): { mcVersion?: string; family: LoaderFamily; loaderVersion?: string } {
   const read = (rel: string): string => {
     try {
       return fs.readFileSync(path.join(root, rel), 'utf8').trim()

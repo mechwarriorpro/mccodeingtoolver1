@@ -24,6 +24,7 @@ import { scanDependencies } from './deps'
 import { scaffoldProject, templateRoot } from './scaffold'
 import { sourceJavaLevel } from '../build/gradle'
 import { compareMcVersions, type Loader } from '../versions/catalog'
+import { rewriteAssetVariants, type VariantRewriteReport } from './blockvariants'
 
 export type Layout = 'neoforge' | 'forge-gradle' | 'architectury' | 'fabric' | 'unknown'
 
@@ -301,6 +302,15 @@ export interface PortPlan {
   manual: PortStep[]
   /** Blocking problems that make this port a bad idea right now. */
   blockers: string[]
+  /**
+   * What must not change, stated as rules rather than left to goodwill.
+   *
+   * An update drops features by inches: a screen rewritten "while I was in
+   * there", a config key renamed because the new one reads better. Naming the
+   * things that are off-limits is the only way a plan can be held to them, and
+   * it is what `MIGRATION.md` and the agent both point at.
+   */
+  preserve: string[]
   /** One-paragraph summary for the UI and the migration report. */
   summary: string
 }
@@ -501,13 +511,22 @@ export function planPort(dir: string, target: { loader: Loader; mcVersion: strin
     }
   }
 
+  const preserve = [
+    'Every gameplay feature: block and item behaviour, recipes, drops, mob behaviour, worldgen, progression and every config default. The version changed; the mod did not.',
+    'Every GUI feature: screens, menus, containers, HUD elements, key binds and their layout, exactly as they are today.',
+    'All assets — textures, models, blockstates, sounds, language files and data — carried across file for file. Nothing is regenerated for the sake of it.',
+    'The mod id, package root, class names, public method signatures, registration order and config keys: worlds, saves and add-on integrations depend on them.',
+    'Comments, javadoc and formatting outside the lines actually being edited.',
+    'Only the hooks and compatibility points a crossed boundary genuinely removed: event handlers, registration calls, loader integration and the build file. Everything else is off-limits.'
+  ]
+
   const summary = alreadyTarget
     ? `This project is already ${target.loader} ${target.mcVersion}.`
     : `Porting ${from.loader} ${from.mcVersion || '?'} → ${target.loader} ${target.mcVersion}` +
       `${majorJump ? `, a jump of several generations` : ''}. The build script and metadata are regenerated; ` +
       `${manual.filter((m) => m.kind === 'api').length} API-level changes need real edits, not search-and-replace.`
 
-  return { from, target, alreadyTarget, majorJump, java, automatic, manual, blockers, summary }
+  return { from, target, alreadyTarget, majorJump, java, automatic, manual, blockers, preserve, summary }
 }
 
 /** The migration report written into the project root. */
@@ -567,7 +586,8 @@ export function migrationReport(
   plan: PortPlan,
   date = new Date(),
   scan?: Parameters<typeof dependencySection>[0],
-  origin?: ConvertOptions['origin']
+  origin?: ConvertOptions['origin'],
+  extra?: { blockVariants?: VariantRewriteReport; missingResources?: string[] }
 ): string {
   const { from, target } = plan
   const lines: string[] = []
@@ -596,7 +616,36 @@ export function migrationReport(
   lines.push('## What was done for you')
   lines.push('')
   for (const a of plan.automatic) lines.push(`- ${a}`)
+  if (extra?.blockVariants) {
+    lines.push(`- Block variants: ${extra.blockVariants.summary}`)
+    for (const f of extra.blockVariants.files.filter((x) => x.changed).slice(0, 25)) {
+      lines.push(`  - \`${f.rel}\`${f.notes.length ? ` — ${f.notes.join('; ')}` : ''}`)
+    }
+    for (const f of extra.blockVariants.failed) lines.push(`  - \`${f.rel}\` — could not be converted: ${f.error}`)
+  }
   lines.push('')
+  lines.push('## What must not change')
+  lines.push('')
+  lines.push(
+    'This is an update, not a redesign. Change the hooks and compatibility points a crossed boundary ' +
+      'actually removed — event handlers, registration, loader integration, the build file — and nothing else.'
+  )
+  lines.push('')
+  for (const p of plan.preserve) lines.push(`- ${p}`)
+  lines.push('')
+  if (extra?.missingResources?.length) {
+    lines.push('## Resources that did not come across')
+    lines.push('')
+    lines.push(
+      `**${extra.missingResources.length} file(s) exist in the old project and not in this one.** ` +
+        'A port is meant to carry every asset across, so each of these is a real loss rather than a ' +
+        'deliberate exclusion — find out why before building.'
+    )
+    lines.push('')
+    for (const r of extra.missingResources.slice(0, 60)) lines.push(`- \`${r}\``)
+    if (extra.missingResources.length > 60) lines.push(`- …and ${extra.missingResources.length - 60} more`)
+    lines.push('')
+  }
   lines.push('## What you still have to do')
   lines.push('')
   if (!plan.manual.length) {
@@ -689,6 +738,15 @@ export interface ConvertOptions {
   /** Write a backup of the source first. Default true. */
   backup?: boolean
   /**
+   * Bring every blockstate file into the target version's variant keys, and
+   * write the item models a modern version expects as their own file.
+   *
+   * Off by default at this level so callers that do not know about it keep
+   * behaving exactly as they did; the Update tab turns it on, because a 1.12
+   * block ported to 1.21.1 with `normal` keys places with no texture at all.
+   */
+  blockVariants?: boolean
+  /**
    * The sources did not come from a project: they were decompiled from this jar
    * (see jarport.ts). Recorded in MIGRATION.md and `.agent/port.json` because
    * the agent has to know the code is reconstructed, not the author's own.
@@ -710,6 +768,15 @@ export interface ConvertResult {
   copiedResources: number
   /** Build output and IDE files that were deliberately skipped. */
   skipped: string[]
+  /**
+   * Resource files the source had and the new project does not.
+   *
+   * A port that silently drops a texture is a port that silently drops a
+   * feature, so anything missing is named here rather than counted.
+   */
+  missingResources?: string[]
+  /** What the block-variant option did, when it was asked for. */
+  blockVariants?: VariantRewriteReport
   /** What the sources still need beyond Minecraft, for the UI to offer. */
   dependencies?: { package: string; name?: string; kind: string; files: number; declared?: string[]; homepage?: string }[]
 }
@@ -751,6 +818,39 @@ function copyTree(
   }
   walk('')
   return count
+}
+
+/**
+ * Resource files the source had that the ported project does not.
+ *
+ * Uses the same skip rules as the copy above, so a file left out on purpose —
+ * legacy metadata the new loader cannot read — is not reported as missing.
+ * Listing only the genuine losses is what makes the list worth reading: a
+ * report padded with known exclusions is one the user learns to skip.
+ */
+export function findMissingResources(srcRoot: string, dstRoot: string): string[] {
+  const missing: string[] = []
+  if (!fs.existsSync(srcRoot)) return missing
+  const walk = (rel: string): void => {
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(path.join(srcRoot, rel), { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      const childRel = rel ? `${rel}/${e.name}` : e.name
+      if (SKIP_DIRS.has(e.name)) continue
+      if (RESOURCE_SKIP.test(childRel)) continue
+      if (e.isDirectory()) {
+        walk(childRel)
+      } else if (e.isFile()) {
+        if (!fs.existsSync(path.join(dstRoot, childRel))) missing.push(childRel)
+      }
+    }
+  }
+  walk('')
+  return missing.sort()
 }
 
 /**
@@ -841,13 +941,29 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
 
   // ---- resources, minus metadata the new loader cannot read --------------
   const srcResources = path.join(srcAbs, 'src', 'main', 'resources')
+  const dstResources = path.join(dstAbs, 'src', 'main', 'resources')
   let copiedResources = 0
   if (fs.existsSync(srcResources)) {
-    copiedResources = copyTree(srcResources, path.join(dstAbs, 'src', 'main', 'resources'), {
+    copiedResources = copyTree(srcResources, dstResources, {
       skip: SKIP_DIRS,
       filter: (rel) => !RESOURCE_SKIP.test(rel)
     })
   }
+
+  // ---- blockstate keys for the version being ported to -------------------
+  // The copy above moved every asset across untouched; this is the one pass
+  // that is allowed to rewrite one, and only the variant keys inside it.
+  /*
+   * Every namespace, not just the mod's own: a ported project often carries
+   * `assets/minecraft/…` overrides and third-party namespaces, and a legacy
+   * blockstate in one of those is just as invisible on the target version.
+   */
+  const blockVariants = opts.blockVariants
+    ? rewriteAssetVariants({ resourcesRoot: dstResources, toMc: opts.target.mcVersion })
+    : undefined
+
+  // ---- what did not survive the copy -------------------------------------
+  const missing = findMissingResources(srcResources, dstResources)
 
   // ---- what the sources need that the port cannot carry -------------------
   // Scanned from the *source* project: the copied tree is the same code, but the
@@ -856,7 +972,7 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
 
   // ---- migration report --------------------------------------------------
   const reportPath = path.join(dstAbs, 'MIGRATION.md')
-  fs.writeFileSync(reportPath, migrationReport(plan, new Date(), scan, opts.origin), 'utf8')
+  fs.writeFileSync(reportPath, migrationReport(plan, new Date(), scan, opts.origin, { blockVariants, missingResources: missing }), 'utf8')
 
   // The agent should know where to start, without being told twice.
   const agentNote = path.join(dstAbs, '.agent')
@@ -871,6 +987,10 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
           to: opts.target,
           copiedSources,
           copiedResources,
+          // The rules the agent is held to while it works through MIGRATION.md.
+          preserve: plan.preserve,
+          ...(missing.length ? { missingResources: missing } : {}),
+          ...(blockVariants ? { blockVariants: { summary: blockVariants.summary, changed: blockVariants.changed, itemModelsAdded: blockVariants.itemModelsAdded } } : {}),
           dependencies: scan.dependencies
             .filter((d) => d.kind !== 'game')
             .map((d) => ({ package: d.package, name: d.name, kind: d.kind, files: d.files })),
@@ -895,6 +1015,8 @@ export function convertProject(opts: ConvertOptions): ConvertResult {
     copiedSources,
     copiedResources,
     skipped: from.legacyFiles,
+    missingResources: missing,
+    ...(blockVariants ? { blockVariants } : {}),
     dependencies: scan.dependencies
       .filter((d) => d.kind !== 'game')
       .map((d) => ({ package: d.package, name: d.name, kind: d.kind, files: d.files, declared: d.declared, homepage: d.homepage }))

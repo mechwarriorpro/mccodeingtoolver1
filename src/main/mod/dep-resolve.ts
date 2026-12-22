@@ -270,6 +270,26 @@ export interface IdentifiedFile {
  * difference between a scan of 200 mods taking two seconds and taking four
  * minutes. Jars the service has never seen are simply absent from the answer.
  */
+/**
+ * Hash a mod's bytes — reading them out of a compacted pack's container when
+ * that is where the mod lives.
+ *
+ * Hashing the container instead would give every mod in a compacted pack the
+ * same hash, so all of them would be identified as whichever one matched.
+ */
+export async function sha1OfMod(file: string, entry?: string): Promise<string | null> {
+  if (!entry) return sha1Of(file)
+  try {
+    const { default: AdmZip } = await import('adm-zip')
+    const bytes = new AdmZip(file).readFile(entry)
+    if (!bytes) return null
+    const crypto = await import('node:crypto')
+    return crypto.createHash('sha1').update(bytes).digest('hex')
+  } catch {
+    return null
+  }
+}
+
 export async function identifyFiles(files: { path: string; hash: string }[]): Promise<{ ok: boolean; found: IdentifiedFile[]; error?: string }> {
   if (!files.length) return { ok: true, found: [] }
   const byHash = new Map(files.map((f) => [f.hash, f.path]))

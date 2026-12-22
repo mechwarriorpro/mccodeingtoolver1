@@ -355,6 +355,12 @@ check('a mods folder is recognised', () => {
 check('an empty folder is not one', () => {
   assert.equal(pack.looksLikeModsFolder(tmp('empty')), false)
 })
+check('a folder of .zip mods — how a 1.2.5 pack ships them — is one', () => {
+  const dir = tmp('zips')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'oldmod.zip'), 'x')
+  assert.ok(pack.looksLikeModsFolder(dir))
+})
 check('scanning a pack folder finds the same mods as its mods folder', () => {
   const viaPack = pack.scanModsFolder(complete)
   const viaMods = pack.scanModsFolder(path.join(complete, 'mods'))
@@ -420,6 +426,58 @@ check('a fabric pack identifies its game version and loader from jar metadata', 
   const v = pack.packVersions(pack.scanModsFolder(fabricDir))
   assert.equal(v.mcVersion, '1.21')
   assert.equal(v.loader, 'fabric')
+})
+check('a mod shipped as a .zip — how a 1.2.5 pack does it — is read, not skipped', () => {
+  /*
+   * A real 1.2.5 Technic pack has 28 of its 31 mods as `.zip`. Filtering on
+   * `.jar` alone filed all 28 under `ignored`, which no plan ever reads, so the
+   * pack looked like it had three mods in it.
+   */
+  const dir = tmp('zipmod')
+  const mods = path.join(dir, 'mods')
+  fs.mkdirSync(mods, { recursive: true })
+  const zip = new AdmZip()
+  zip.addFile('mcmod.info', Buffer.from(JSON.stringify([{ modid: 'buildcraft', name: 'BuildCraft', version: '2.2.11' }]), 'utf8'))
+  zip.writeZip(path.join(mods, '[1]buildcraft-client-A-core-2.2.11.zip'))
+
+  const scan = pack.scanModsFolder(dir)
+  assert.equal(scan.mods.length, 1, 'a .zip under mods/ is a mod')
+  assert.equal(scan.mods[0].modId, 'buildcraft')
+  assert.equal(scan.ignored.length, 0, 'and it must not be filed as an other file')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+check('one jar\'s file name is not enough to call the whole pack that version', () => {
+  /*
+   * `[1]industrialcraft-2-client_1.43.jar` made a real 1.2.5 Technic pack
+   * report "This pack is on 1.43" — that is IndustrialCraft's own version —
+   * and the port then compared everything against it.
+   */
+  const dir = tmp('loneguess')
+  const zip = new AdmZip()
+  zip.addFile('nothing.txt', Buffer.from('x')) // no metadata, so the name is all we have
+  zip.writeZip(path.join(dir, 'mods', 'industrialcraft-2-client_1.43.jar'))
+
+  assert.equal(pack.packVersions(pack.scanModsFolder(dir)).mcVersion, undefined, 'a lone 1.43 must not become the pack version')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+check('a pack whose jars declare nothing takes its game version from their file names', () => {
+  /*
+   * Not one jar in a real 1.7.10 pack declares a `minecraft` dependency, and
+   * neither does a 1.6.4 one. The version therefore came back empty, which left
+   * every port downstream with nothing to compare against: 5 of 6 port attempts
+   * on real packs failed with "this jar does not declare which Minecraft
+   * version it was built for".
+   */
+  const dir = tmp('nameonly')
+  const zip = new AdmZip()
+  zip.addFile('nothing-here.txt', Buffer.from('x')) // no manifest, no metadata
+  zip.writeZip(path.join(dir, 'mods', 'SomeMod-1.7.10-2.0.0.jar'))
+  zip.writeZip(path.join(dir, 'mods', 'OtherMod-1.7.10-5.1.jar')) // two jars have to agree
+  const v = pack.packVersions(pack.scanModsFolder(dir))
+  assert.equal(v.mcVersion, '1.7.10')
+  fs.rmSync(dir, { recursive: true, force: true })
 })
 
 check('a newer build of one mod is checked against the folder it would join', () => {
@@ -581,6 +639,51 @@ check('a pre-1.13 jar is read from mcmod.info', () => {
   fs.rmSync(old, { recursive: true, force: true })
 })
 
+check('an mcmod.info with a raw tab or newline in it is still read', () => {
+  /*
+   * Descriptions are hand-written, and a literal tab or newline inside a JSON
+   * string fails JSON.parse anywhere. The catch reported the jar as having no
+   * metadata at all — which is how ChickenChunks, EnderStorage and Iron Chest
+   * each dropped out of a real 1.7.10 pack's update list.
+   */
+  const dir = tmp('messyinfo')
+  const zip = new AdmZip()
+  const raw =
+    '[{"modid":"chickenchunks","name":"ChickenChunks","version":"1.3.4",' +
+    '"description":"first line\tand a tab\nand a newline"}]'
+  zip.addFile('mcmod.info', Buffer.from(raw, 'utf8'))
+  const jar = path.join(dir, 'mods', 'ChickenChunks-1.7.10-1.3.4.19-universal.jar')
+  fs.mkdirSync(path.dirname(jar), { recursive: true })
+  zip.writeZip(jar)
+
+  assert.throws(() => JSON.parse(raw), 'the fixture really is invalid JSON')
+  const mod = pack.readModJar(jar)
+  assert.equal(mod.unreadable, undefined, 'it must not be reported as unreadable')
+  assert.equal(mod.modId, 'chickenchunks')
+  assert.equal(mod.version, '1.3.4')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+check('the older lowercase `modlist` spelling in mcmod.info is read', () => {
+  // Forge wrote `modList`; the earlier `modinfoversion: 2` shape wrote `modlist`.
+  // Reading only the capitalised one made an OpenComputers jar read as empty.
+  const dir = tmp('lowerlist')
+  const zip = new AdmZip()
+  zip.addFile(
+    'mcmod.info',
+    Buffer.from('{"modinfoversion":2,"modlist":[{"modid":"opencomputers","name":"OpenComputers","version":"1.2.1"}]}', 'utf8')
+  )
+  const jar = path.join(dir, 'mods', 'opencomputers-mc1.6.4-1.2.1.jar')
+  fs.mkdirSync(path.dirname(jar), { recursive: true })
+  zip.writeZip(jar)
+
+  const mod = pack.readModJar(jar)
+  assert.equal(mod.unreadable, undefined)
+  assert.equal(mod.modId, 'opencomputers')
+  assert.equal(mod.version, '1.2.1')
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
 /* ------------------------------------- one mod, and what has to come with it */
 
 section('updating one mod brings its dependencies with it')
@@ -712,6 +815,15 @@ check('loader words are not part of the id', () => {
   assert.equal(pack.inferFromFileName('jei-1.20.1-forge-15.2.0.27.jar').modId, 'jei')
   assert.equal(pack.inferFromFileName('sodium-fabric-mc1.20.1-0.5.0.jar').modId, 'sodium')
   assert.equal(pack.inferFromFileName('jei-1.20.1-forge-15.2.0.27.jar').version, '15.2.0.27')
+})
+check('an explicit mc-version beats a bare version that is the mod\'s own', () => {
+  // GregsLighting-1.3.1-mc1.2.5-client.jar is a 1.2.5 mod at version 1.3.1.
+  // Taking the first version-ish token as the Minecraft one offered a port from
+  // "Minecraft 1.3.1", a version the jar never shipped for.
+  const v = pack.inferFromFileName('GregsLighting-1.3.1-mc1.2.5-client.jar')
+  assert.equal(v.mcVersion, '1.2.5')
+  assert.equal(v.version, '1.3.1')
+  assert.equal(v.modId, 'gregslighting')
 })
 check('a name with nothing id-like in it is refused, not invented', () => {
   assert.equal(pack.inferFromFileName('mod.jar'), null)

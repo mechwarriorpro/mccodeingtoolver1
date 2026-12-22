@@ -154,7 +154,7 @@ import { isGradleProject, runLocalBuild, buildLogPath, findBuiltJar, gitSummary 
 import { ghPreflight, initGithubRepo, runActionsBuild } from '../build/actions'
 import { repoState, suggestRepoName } from '../build/repo'
 import { scanDependencies } from '../mod/deps'
-import { declareJarDependency, findCandidates, findVersionFile, identifyFiles, libsDir, newestVersionFor, projectInfo, sha1Of } from '../mod/dep-resolve'
+import { declareJarDependency, findCandidates, findVersionFile, identifyFiles, libsDir, newestVersionFor, projectInfo, sha1Of, sha1OfMod } from '../mod/dep-resolve'
 import type { PackMod } from '../mod/modpack'
 import {
   backUp,
@@ -167,6 +167,8 @@ import {
   writeLoaderFile,
   type LoaderFamily
 } from '../mod/packupdate'
+import { loaderForFamily, portModToTarget, portSummary, portingMods, type PortModResult } from '../mod/packport'
+import { CONTAINER_NAME, compactPack, isCompacted, jarJarSupported, restoreCompact } from '../mod/compact'
 import { planPackTransfer, versionFromInstallerName } from '../mod/transfer'
 import { folderName, looksLikeProject, mergeProjects, projectKey, projectSearchRoots, scanForProjects } from '../mod/projects'
 import { adoptJar, describeScan, displayNames, inferFromFileName, packVersions, verifyInferredId, planModUpdate, planUpdate, previewAdoption, readModJar, removeJar, resolveModsDir, scanModsFolder } from '../mod/modpack'
@@ -1569,6 +1571,7 @@ export function registerIpc(): void {
         license?: string
         backup?: boolean
         fromMcVersion?: string
+        blockVariants?: boolean
       }
     ) => {
       const source = await portSourceDir(opts.sourceDir, opts.fromMcVersion)
@@ -1584,6 +1587,7 @@ export function registerIpc(): void {
         // A jar is never modified, and its staging folder is disposable, so
         // backing it up would only copy decompiled code nobody needs twice.
         backup: fromJar ? false : opts.backup,
+        blockVariants: opts.blockVariants,
         origin: fromJar ? { kind: 'jar', file: path.basename(opts.sourceDir), decompiled: true } : undefined
       })
       if (res.ok) send('fork:list-changed')
@@ -1648,7 +1652,7 @@ export function registerIpc(): void {
     const dir = opts.dir || activeProjectDir(cfg)
     if (!dir) return { ok: false, error: 'No project open.' }
     if (!/^https:\/\//i.test(opts.url)) return { ok: false, error: 'Only https downloads are allowed.' }
-    if (!/\.jar$/i.test(opts.name)) return { ok: false, error: 'That is not a jar file.' }
+    if (!/\.(jar|zip)$/i.test(opts.name)) return { ok: false, error: 'That is not a jar file.' }
     try {
       const target = path.join(libsDir(dir), path.basename(opts.name))
       fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -1698,7 +1702,7 @@ export function registerIpc(): void {
   /** Name the jars in a pack, by SHA-1, so the list says "Create" not "create.jar". */
   ipcMain.handle('pack:identify', async (_e, chosen: string) => {
     const scan = scanModsFolder(chosen)
-    const hashed = await Promise.all(scan.mods.map(async (m) => ({ path: m.path, hash: await sha1Of(m.path) })))
+    const hashed = await Promise.all(scan.mods.map(async (m) => ({ path: m.file, hash: await sha1OfMod(m.path, m.entry) })))
     const usable = hashed.filter((h): h is { path: string; hash: string } => !!h.hash)
     const res = await identifyFiles(usable)
     if (!res.ok) return { ok: false, error: res.error, identified: [] }
@@ -1711,7 +1715,7 @@ export function registerIpc(): void {
     // A jar Modrinth has never seen is normal — a dev build, a private mod, a
     // fork. It stays in the report as unidentified rather than disappearing.
     const known = new Set(identified.map((i) => i.path))
-    const unidentified = scan.mods.filter((m) => !known.has(m.path)).map((m) => ({ path: m.path, file: m.file, modId: m.modId }))
+    const unidentified = scan.mods.filter((m) => !known.has(m.file)).map((m) => ({ path: m.path, file: m.file, modId: m.modId }))
     return { ok: true, identified, unidentified, versions: packVersions(scan) }
   })
 
@@ -1727,7 +1731,7 @@ export function registerIpc(): void {
     if (!mcVersion || !loader) {
       return { ok: false, error: 'Could not tell which Minecraft version this pack is for.', updates: [], mcVersion, loader }
     }
-    const hashed = await Promise.all(scan.mods.map(async (m) => ({ path: m.path, hash: await sha1Of(m.path) })))
+    const hashed = await Promise.all(scan.mods.map(async (m) => ({ path: m.file, hash: await sha1OfMod(m.path, m.entry) })))
     const res = await identifyFiles(hashed.filter((h): h is { path: string; hash: string } => !!h.hash))
     if (!res.ok) return { ok: false, error: res.error, updates: [], mcVersion, loader }
 
@@ -1737,7 +1741,7 @@ export function registerIpc(): void {
 
     const updates = await Promise.all(
       candidates.map(async (f) => {
-        const mod = scan.mods.find((m) => m.path === f.path)
+        const mod = scan.mods.find((m) => m.file === f.path)
         const newest = await newestVersionFor(f.projectId ?? '', { mcVersion, loader })
         const current = f.versionId
         // Same version id means the file is already the newest; a different one
@@ -1789,7 +1793,9 @@ export function registerIpc(): void {
    */
   ipcMain.handle('pack:download', async (_e, opts: { dir: string; url: string; name: string; replacePath?: string }) => {
     if (!/^https:\/\//i.test(opts.url)) return { ok: false, error: 'Only https downloads are allowed.' }
-    if (!/\.jar$/i.test(opts.name)) return { ok: false, error: 'That is not a jar file.' }
+    // `.zip` as well: a 1.2.5 pack ships its mods as `.zip`, and the file that
+    // replaces one has to be accepted by the same rule that accepts the old one.
+    if (!/\.(jar|zip)$/i.test(opts.name)) return { ok: false, error: 'That is not a jar file.' }
     const { dir } = resolveModsDir(opts.dir)
     try {
       fs.mkdirSync(dir, { recursive: true })
@@ -2108,11 +2114,23 @@ export function registerIpc(): void {
    */
   ipcMain.handle(
     'pack:wholePlan',
-    async (_e, opts: { dir: string; mcVersion: string; family?: LoaderFamily; loaderVersion?: string }) => {
+    async (_e, opts: {
+      dir: string
+      mcVersion: string
+      family?: LoaderFamily
+      loaderVersion?: string
+      /**
+       * What the user says the pack is on today, for packs that say nothing
+       * about themselves. It wins over `bin/version` and over every guess read
+       * off a jar's file name, because without it the port step of a pack like
+       * the 1.2.5 Technic Pack cannot start at all.
+       */
+      current?: { mcVersion?: string; family?: LoaderFamily }
+    }) => {
       const root = opts.dir
       if (!fs.existsSync(root)) return { ok: false, error: `No such folder: ${root}` }
-      const current = currentPackVersion(root)
-      const family: LoaderFamily = opts.family ?? current.family
+      const current = currentPackVersion(root, opts.current)
+      let family: LoaderFamily = opts.family ?? current.family
       if (!opts.mcVersion) return { ok: false, error: 'Pick the Minecraft version to update to.' }
       if (!opts.loaderVersion) return { ok: false, error: `Pick the ${family === 'unknown' ? 'loader' : family} version to update to.` }
 
@@ -2120,10 +2138,55 @@ export function registerIpc(): void {
       const modsDir = fs.existsSync(path.join(root, 'mods')) ? path.join(root, 'mods') : root
       const scan = scanModsFolder(modsDir)
 
+      /*
+       * What the pack runs, read from the jars, when the launcher's own file is
+       * gone. A legacy Technic pack has no `bin/version` — 1.2.5, 1.6.4 and
+       * 1.7.10 packs in the wild all lacked one — so `currentPackVersion` came
+       * back with no version at all. That empty version is what `pack:portMissing`
+       * hands back as `packMcVersion`, and without it 5 of 6 port attempts on
+       * real packs failed with "this jar does not declare which Minecraft
+       * version it was built for".
+       */
+      const fromJars = packVersions(scan)
+      if (!current.mcVersion && fromJars.mcVersion) current.mcVersion = fromJars.mcVersion
+      if (family === 'unknown' && fromJars.loader) family = fromJars.loader
+
+      /*
+       * A jar whose own metadata cannot be read still belongs in the plan.
+       *
+       * `scanModsFolder` keeps those under `inferred`, identified by file name
+       * alone. They used to stop there: on real legacy packs that was 6 of 6
+       * jars (1.2.5), 16 of 29 (1.6.4) and 7 of 17 (1.7.10) — neither updated,
+       * ported, removed nor listed, while the summary told the user the pack had
+       * no mod jars at all. A guess is labelled as a guess everywhere else in
+       * this app; here it only has to put the file in front of the user with an
+       * id to try, and the strict slug match below stops a wrong guess being
+       * treated as the right mod.
+       */
+      const seen = new Set(scan.mods.map((m) => m.path))
+      const scanned: { path: string; file: string; modId?: string; version?: string; name?: string; entry?: string }[] = [
+        ...scan.mods.map((m) => ({ path: m.path, file: m.file, modId: m.modId, version: m.version, name: m.name, entry: m.entry })),
+        ...scan.inferred
+          .filter((g) => !seen.has(g.path))
+          .map((g) => ({ path: g.path, file: g.file, modId: g.modId, version: g.version, name: g.name }))
+      ]
+      /*
+       * And one more: a jar with no metadata *and* nothing version-like in its
+       * name (`slick-util.jar`) produces no guess either, so it sat in neither
+       * list and disappeared from the plan completely. It is named
+       * `unidentified` by `planPackUpdate`, which is the truth about it.
+       */
+      const covered = new Set(scanned.map((m) => m.file))
+      const modsRoot = resolveModsDir(modsDir).dir
+      for (const rel of scan.unreadableJars) {
+        if (covered.has(rel)) continue
+        scanned.push({ path: path.join(modsRoot, rel), file: rel })
+      }
+
       // Identify by hash where possible: a mod id guessed from a file name cannot
       // be trusted to answer "is there a build for 1.21.1", and getting that wrong
       // replaces a working mod with the wrong mod.
-      const hashed = await Promise.all(scan.mods.map(async (m) => ({ path: m.path, hash: await sha1Of(m.path) })))
+      const hashed = await Promise.all(scanned.map(async (m) => ({ path: m.file, hash: await sha1OfMod(m.path, m.entry) })))
       const identified = await identifyFiles(hashed.filter((h): h is { path: string; hash: string } => !!h.hash))
       const byPath = new Map<string, { projectId?: string; versionNumber?: string }>()
       if (identified.ok) for (const f of identified.found) byPath.set(f.path, { projectId: f.projectId, versionNumber: f.versionNumber })
@@ -2131,8 +2194,8 @@ export function registerIpc(): void {
       const loaderForModrinth = family === 'neoforge' ? 'neoforge' : family === 'forge' ? 'forge' : family === 'fabric' ? 'fabric' : family === 'quilt' ? 'quilt' : ''
 
       const resolved = await Promise.all(
-        scan.mods.map(async (m) => {
-          const known = byPath.get(m.path)
+        scanned.map(async (m) => {
+          const known = byPath.get(m.file)
           const projectId = known?.projectId
           if (!projectId) {
             // No hash match: search by mod id and take a project only when the
@@ -2173,7 +2236,7 @@ export function registerIpc(): void {
         files: survey.files,
         mods: resolved
       })
-      return { ok: true, plan, skipped: survey.skipped, counts: { files: survey.files.length, mods: scan.mods.length } }
+      return { ok: true, plan, skipped: survey.skipped, counts: { files: survey.files.length, mods: scanned.length } }
     }
   )
 
@@ -2363,8 +2426,86 @@ export function registerIpc(): void {
     }
   )
 
+  /**
+   * Port the mods that have no build for the target, and put the jars back.
+   *
+   * This is the third option in the "no build for the target" list: rather than
+   * leaving a mod behind or deleting it, it is decompiled, ported to the target
+   * version and loader, built, and installed over the original file. The plan
+   * decides *which* mods; this only carries out what the user ticked.
+   *
+   * Slow by nature — each mod decompiles once, then Gradle resolves its
+   * dependencies — so progress is streamed on `pack:port:line` rather than
+   * leaving the button spinning with no explanation. A failure is per-mod and
+   * non-fatal: the jar that was already there stays where it is.
+   */
+  ipcMain.handle(
+    'pack:portMissing',
+    async (_e, opts: { plan: ReturnType<typeof planPackUpdate>; files: string[]; build?: boolean }) => {
+      const plan = opts.plan
+      const picked = loaderForFamily(plan.target.family)
+      if (!picked.loader) return { ok: false, error: picked.error, results: [], summary: picked.error }
+
+      const jobs = portingMods(plan, opts.files)
+      if (!jobs.length) {
+        return { ok: true, results: [], summary: 'Nothing to port — every mod already has a build for the target.' }
+      }
+
+      const cfg = loadConfig()
+      const results: PortModResult[] = []
+      for (const mod of jobs) {
+        send('pack:port:line', { file: mod.file, line: `starting ${mod.file}` })
+        const res = await portModToTarget({
+          packRoot: plan.root,
+          mod,
+          target: { mcVersion: plan.target.mcVersion, loader: picked.loader },
+          // What the pack runs today is what a jar that declares no version was
+          // built for — without it the port has nothing to compare against.
+          packMcVersion: plan.current.mcVersion,
+          javaPath: cfg.javaPath || undefined,
+          decompilerJar: cfg.decompilerJar || undefined,
+          build: opts.build,
+          onLine: (line) => send('pack:port:line', { file: mod.file, line })
+        })
+        results.push(res)
+        send('pack:port:done', { file: mod.file, ok: res.ok, stage: res.stage, error: res.error })
+      }
+      return { ok: results.every((r) => r.ok), results, summary: portSummary(results) }
+    }
+  )
+
   /** What the pack currently says it runs, so the UI can offer a sensible target. */
   ipcMain.handle('pack:version', (_e, dir: string) => currentPackVersion(dir))
+
+  /**
+   * Compact & Optimise: back up the pack, then put every mod in one file.
+   *
+   * The whole operation is one synchronous call on purpose — the swap at the
+   * end has to happen only after the container has been verified, and letting
+   * anything interleave between "verify" and "delete the originals" is how a
+   * pack ends up with neither the loose jars nor a working container.
+   */
+  ipcMain.handle('pack:compact', (_e, opts: { dir: string; mcVersion?: string }) => {
+    if (!opts?.dir) return { ok: false, error: 'Pick the pack folder first.' }
+    if (!fs.existsSync(opts.dir)) return { ok: false, error: `No such folder: ${opts.dir}` }
+    const mcVersion = opts.mcVersion || currentPackVersion(opts.dir).mcVersion
+    const lines: string[] = []
+    const res = compactPack({ packRoot: opts.dir, mcVersion, onLine: (l) => lines.push(l) })
+    return { ...res, lines, supported: jarJarSupported(mcVersion) }
+  })
+
+  /** Put a compacted pack's mods back as individual files. */
+  ipcMain.handle('pack:restore', (_e, dir: string) => {
+    if (!dir) return { ok: false, error: 'Pick the pack folder first.' }
+    if (!fs.existsSync(dir)) return { ok: false, error: `No such folder: ${dir}` }
+    return restoreCompact({ packRoot: dir })
+  })
+
+  /** Whether this pack is currently compacted, and how much it holds. */
+  ipcMain.handle('pack:compactState', (_e, dir: string) => {
+    if (!dir || !fs.existsSync(dir)) return { compacted: false, nested: 0, name: CONTAINER_NAME }
+    return { ...isCompacted(dir), name: CONTAINER_NAME }
+  })
 
   /**
    * Read a pack's own loader jar — `bin/modpack.jar`, the file Technic launches.
@@ -2412,13 +2553,13 @@ export function registerIpc(): void {
         // Identify the source mods by hash before trusting anything read from a
         // file name: "is there a build for 1.21.1" answered for the wrong mod
         // replaces a working jar with an unrelated one.
-        const hashed = await Promise.all(sourceScan.mods.map(async (m) => ({ path: m.path, hash: await sha1Of(m.path) })))
+        const hashed = await Promise.all(sourceScan.mods.map(async (m) => ({ path: m.file, hash: await sha1OfMod(m.path, m.entry) })))
         const identified = await identifyFiles(hashed.filter((h): h is { path: string; hash: string } => !!h.hash))
         const byPath = new Map<string, { projectId?: string; versionNumber?: string }>()
         if (identified.ok) for (const f of identified.found) byPath.set(f.path, { projectId: f.projectId, versionNumber: f.versionNumber })
 
         const resolveOne = async (m: (typeof sourceScan.mods)[number]) => {
-          const known = byPath.get(m.path)
+          const known = byPath.get(m.file)
           let projectId = known?.projectId
           if (!projectId) {
             const found = loaderForModrinth

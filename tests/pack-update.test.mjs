@@ -204,6 +204,29 @@ await check('a pack with no readable version says so instead of guessing', () =>
   assert.equal(cur.mcVersion, undefined, 'an unknown version must stay unknown, not default to latest')
 })
 
+await check('what the user says the pack is on beats what detection could not find', () => {
+  // The 1.2.5 Technic Pack: no `bin/version`, no asset naming a version, no two
+  // jars whose file names agree. Without this the port step never starts.
+  const dir = makePack({ 'mods/a.jar': 'x' })
+  const v = pack.currentPackVersion(dir, { mcVersion: '1.2.5', family: 'forge' })
+  assert.equal(v.mcVersion, '1.2.5')
+  assert.equal(v.family, 'forge')
+})
+
+await check('a chosen version keeps what the pack really knows and drops what it contradicts', () => {
+  const dir = makePack({ 'bin/version': '1.20.1-forge-47.1.0\n' })
+  // Only the game version was told, so the loader build still comes from the pack.
+  const versionOnly = pack.currentPackVersion(dir, { mcVersion: '1.7.10' })
+  assert.equal(versionOnly.mcVersion, '1.7.10')
+  assert.equal(versionOnly.family, 'forge')
+  assert.equal(versionOnly.loaderVersion, '47.1.0')
+  // Changing the loader leaves a build that belonged to the old one behind.
+  const loaderOnly = pack.currentPackVersion(dir, { family: 'neoforge' })
+  assert.equal(loaderOnly.mcVersion, '1.20.1')
+  assert.equal(loaderOnly.family, 'neoforge')
+  assert.equal(loaderOnly.loaderVersion, undefined)
+})
+
 /* ================================================= part 1: the plan's rules */
 
 function planFor(mods, opts = {}) {
@@ -649,6 +672,21 @@ await check('a downgrade is named as one', () => {
     target: { mcVersion: '1.20.1', family: 'neoforge', loaderVersion: '20.4.1' }
   })
   assert.ok(plan.summary.some((l) => /downgrade/i.test(l)))
+})
+
+await check('a pack that does not declare its Minecraft version is not called "already on" the target', () => {
+  /*
+   * Three real legacy packs (1.2.5, 1.6.4, 1.7.10) have no readable
+   * `bin/version`. All three reported "This pack is already on 1.21.1" — a
+   * user reading that closes the window believing the work is done.
+   */
+  const dir = makePack({ 'bin/modpack.jar': 'PK', 'mods/old.jar': 'PK' })
+  const plan = planFor([], { dir, current: { family: 'forge' } })
+  assert.ok(!plan.summary.some((l) => /already on/.test(l)), 'it must not claim the pack is already on the target')
+  assert.ok(
+    plan.summary.some((l) => /does not say which Minecraft version/.test(l)),
+    'it must say the version could not be determined: ' + JSON.stringify(plan.summary[0])
+  )
 })
 
 await check('a legacy pack reports the old game files it carries, and does not delete them', () => {

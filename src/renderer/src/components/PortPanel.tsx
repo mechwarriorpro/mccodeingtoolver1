@@ -49,6 +49,12 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
   const [mcVersions, setMcVersions] = useState<{ id: string; loaders: Loader[] }[]>([])
   const [mc, setMc] = useState('1.21.1')
   const [loader, setLoader] = useState<Loader>('neoforge')
+  /**
+   * On by default: a 1.12 block carried into 1.21.1 with `normal` keys places
+   * with no texture and says nothing about it. Unticking it is for the case
+   * where the user knows the blockstates are already in the right shape.
+   */
+  const [blockVariants, setBlockVariants] = useState(true)
 
   const [plan, setPlan] = useState<PortPlan | null>(null)
   const [busy, setBusy] = useState(false)
@@ -57,6 +63,10 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     reportPath?: string
     copiedSources: number
     copiedResources: number
+    /** Resource files the old project had and this one does not. */
+    missingResources?: string[]
+    /** What the block-variant pass did. */
+    blockVariants?: { scanned: number; changed: number; itemModelsAdded: string[]; summary: string }
     /** What the sources still need; the port copies code, not build files. */
     dependencies?: { package: string; name?: string; kind: string; files: number; declared?: string[] }[]
   } | null>(null)
@@ -143,7 +153,8 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
         loader,
         mcVersion: mc,
         backup: true,
-        fromMcVersion: fromMc || undefined
+        fromMcVersion: fromMc || undefined,
+        blockVariants
       })
       if (!res.ok) {
         onToast(res.error ?? 'The conversion failed', 'err')
@@ -154,6 +165,8 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
         reportPath: res.reportPath,
         copiedSources: res.copiedSources ?? 0,
         copiedResources: res.copiedResources ?? 0,
+        missingResources: res.missingResources,
+        blockVariants: res.blockVariants,
         dependencies: res.dependencies
       })
       setPlan(res.plan ?? plan)
@@ -186,7 +199,8 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
     <div className="port">
       <p className="hint">
         Takes a finished mod — an old release, a fork of an example, the project you are working on, or a built mod jar — and
-        builds it for a different Minecraft version, a different loader, or both.
+        builds it for a different Minecraft version, a different loader, or both. Your code, assets and gameplay are carried
+        across as they are: only the hooks and compatibility points the new version actually requires are changed.
       </p>
 
       {activeDir && (
@@ -328,6 +342,16 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
             </select>
           </label>
         </div>
+        <label className="check">
+          <input type="checkbox" checked={blockVariants} onChange={(e) => setBlockVariants(e.target.checked)} />
+          <span>
+            <b>Include new block variants.</b> Rewrites each <code>blockstates/*.json</code> into the keys {mc} actually
+            looks up — <code>normal</code> and <code>inventory</code> become <code>&quot;&quot;</code>, and the item model
+            modern versions expect as its own file is written from the old <code>inventory</code> key. Models, textures,
+            property keys and block names are left alone. Worth leaving on whenever the two versions are more than a patch
+            apart; without it a ported block places with no texture and the game says nothing.
+          </span>
+        </label>
         <button disabled={!project || busy || needsJarVersion} onClick={() => void makePlan()}>
           {busy
             ? fromJar
@@ -360,6 +384,17 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
                   <li key={a}>{a}</li>
                 ))}
               </ul>
+
+              {plan.preserve && plan.preserve.length > 0 && (
+                <>
+                  <h4 style={{ marginTop: 12 }}>What must not change</h4>
+                  <ul>
+                    {plan.preserve.map((p) => (
+                      <li key={p}>{p}</li>
+                    ))}
+                  </ul>
+                </>
+              )}
 
               {plan.manual.length > 0 && (
                 <>
@@ -410,6 +445,19 @@ export default function PortPanel({ onToast, onEditProject, activeDir }: Props):
             {result.copiedSources} Java {result.copiedSources === 1 ? 'file' : 'files'} and {result.copiedResources}{' '}
             resource {result.copiedResources === 1 ? 'file' : 'files'} carried across.
           </p>
+          {result.blockVariants && (result.blockVariants.changed > 0 || result.blockVariants.itemModelsAdded.length > 0) && (
+            <p className="hint">
+              {result.blockVariants.summary}
+            </p>
+          )}
+          {result.missingResources && result.missingResources.length > 0 && (
+            <div className="hint warn">
+              <b>{result.missingResources.length} resource file{result.missingResources.length === 1 ? '' : 's'} did not come across.</b>{' '}
+              A port is meant to carry every asset, so these are named in <code>MIGRATION.md</code> — look at them before
+              building: {result.missingResources.slice(0, 6).join(', ')}
+              {result.missingResources.length > 6 ? `, and ${result.missingResources.length - 6} more` : ''}.
+            </div>
+          )}
           <p className="hint">
             <code>{result.dir}</code>
           </p>

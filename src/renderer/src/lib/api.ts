@@ -473,6 +473,8 @@ export interface PortPlan {
   /** Things that need a human or the agent. */
   manual: PortStep[]
   blockers: string[]
+  /** What must not change — gameplay, GUI, assets, identity. */
+  preserve: string[]
   summary: string
 }
 
@@ -922,6 +924,8 @@ export interface McfApi {
       backup?: boolean
       /** Which Minecraft version a jar source was built for, when it does not say. */
       fromMcVersion?: string
+      /** Bring blockstates into the target version's variant keys. */
+      blockVariants?: boolean
     }) => Promise<{
       ok: boolean
       error?: string
@@ -932,6 +936,10 @@ export interface McfApi {
       copiedSources?: number
       copiedResources?: number
       skipped?: string[]
+      /** Resource files the old project had and the new one does not. */
+      missingResources?: string[]
+      /** What the block-variant pass did, when it was asked for. */
+      blockVariants?: { scanned: number; changed: number; itemModelsAdded: string[]; summary: string }
       /** What the sources still need; a port copies code, not build files. */
       dependencies?: { package: string; name?: string; kind: string; files: number; declared?: string[]; homepage?: string }[]
     }>
@@ -1065,11 +1073,44 @@ export interface McfApi {
     }>
     version: (dir: string) => Promise<{ mcVersion?: string; family?: string; loaderVersion?: string }>
     /**
+     * Compact & Optimise: back the pack up, recompress every mod, and put them
+     * all in `000-compact.jar` — one file for a pack that has hundreds.
+     *
+     * `warning` is set when the pack's loader predates jar-in-jar: the pack is
+     * still compacted, but its current launcher will no longer read its mods.
+     */
+    compact: (opts: { dir: string; mcVersion?: string }) => Promise<{
+      ok: boolean
+      error?: string
+      warning?: string
+      supported?: boolean
+      backupDir?: string
+      filesBefore?: number
+      filesAfter?: number
+      bytesBefore?: number
+      bytesAfter?: number
+      dropped?: number
+      duplicates?: string[]
+      nested?: number
+      container?: string
+      lines?: string[]
+    }>
+    /** Put a compacted pack's mods back as individual files. */
+    restore: (dir: string) => Promise<{ ok: boolean; error?: string; restored: number; bytes: number }>
+    compactState: (dir: string) => Promise<{ compacted: boolean; nested: number; container?: string; name: string }>
+    /**
      * Work out a whole-pack update to a Minecraft version, without changing
      * anything. Every jar resolved, every loader file compared, and every mod with
      * no build for the target named individually.
      */
-    wholePlan: (opts: { dir: string; mcVersion: string; family?: Loader; loaderVersion?: string }) => Promise<{
+    wholePlan: (opts: {
+      dir: string
+      mcVersion: string
+      family?: Loader
+      loaderVersion?: string
+      /** What the user says the pack is on today, when the pack says nothing. */
+      current?: { mcVersion?: string; family?: Loader }
+    }) => Promise<{
       ok: boolean
       error?: string
       plan?: PackPlan
@@ -1087,6 +1128,31 @@ export interface McfApi {
       results?: { file: string; ok: boolean; error?: string; replaced?: string; removed?: boolean }[]
       loaderFiles?: { rel: string; ok: boolean; error?: string }[]
       failed?: { file: string; error?: string }[]
+    }>
+    /**
+     * Port the mods that have no build for the target: decompile, port to the
+     * target version and loader, build, and install over the original file.
+     * Progress arrives on `events.onPackPortLine`; a failure never removes the
+     * jar that was already there.
+     */
+    portMissing: (opts: {
+      plan: unknown
+      files: string[]
+      /** Stop after generating the projects, without running Gradle. */
+      build?: boolean
+    }) => Promise<{
+      ok: boolean
+      error?: string
+      summary?: string
+      results?: {
+        file: string
+        ok: boolean
+        stage: 'decompile' | 'convert' | 'build' | 'install'
+        error?: string
+        projectDir?: string
+        jarPath?: string
+        logPath?: string
+      }[]
     }>
     scan: (dir: string) => Promise<{
       ok: boolean
@@ -1301,6 +1367,8 @@ export interface McfApi {
     onGithubDeviceTick: (cb: (p: { secondsLeft: number }) => void) => () => void
     onRefLine: (cb: (p: { line: string }) => void) => () => void
     onRefListChanged: (cb: () => void) => () => void
+    onPackPortLine: (cb: (p: { file: string; line: string }) => void) => () => void
+    onPackPortDone: (cb: (p: { file: string; ok: boolean; stage: string; error?: string }) => void) => () => void
     onUpdateState: (cb: (p: UpdateState) => void) => () => void
     onForkListChanged: (cb: () => void) => () => void
     onClipStarted: (cb: (p: { maxMs: number }) => void) => () => void

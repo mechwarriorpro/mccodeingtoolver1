@@ -47,7 +47,8 @@ export function installJar(jarPath: string, instanceDir: string, modId?: string,
   if (!keepOld) {
     const id = modId ?? info.modId
     for (const file of fs.readdirSync(modsDir)) {
-      if (!file.endsWith('.jar')) continue
+      // `.zip` too — the copy being replaced may be one, on a 1.2.5 pack.
+      if (!/\.(jar|zip)$/i.test(file)) continue
       const full = path.join(modsDir, file)
       if (full === target) continue
       try {

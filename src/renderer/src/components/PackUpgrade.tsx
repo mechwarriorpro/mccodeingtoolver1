@@ -52,24 +52,63 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
   const [loaderVersion, setLoaderVersion] = useState('')
   const [loaderChoices, setLoaderChoices] = useState<string[]>([])
   const [current, setCurrent] = useState<{ mcVersion?: string; family?: string; loaderVersion?: string }>({})
+  /**
+   * What the user says the pack is on, which for some packs is the only answer
+   * there is: detection reads `bin/version`, then the loader jar, then the
+   * jars' own metadata, and a 1.2.5 Technic pack has none of them. Without a
+   * source version every port refuses to start, because there is nothing to
+   * compare the target against — so it is asked for rather than left missing.
+   */
+  const [srcMc, setSrcMc] = useState('')
+  const [srcLoader, setSrcLoader] = useState<Loader | ''>('')
 
   const [plan, setPlan] = useState<PackPlan | null>(null)
   /** Which mods the user has ticked. Separate from the plan so re-planning resets it. */
   const [chosen, setChosen] = useState<Set<string>>(new Set())
-  /** Ticked for removal — a mod with no build for the target. */
-  const [removing, setRemoving] = useState<Set<string>>(new Set())
+  /**
+   * What to do with each mod that has no build for the target.
+   *
+   * Defaults to `port` for every one of them: the point of a convert is that
+   * the pack comes out whole, and a mod left behind is a mod missing. `remove`
+   * is the only choice that deletes anything, and it is never the default.
+   */
+  const [missingChoice, setMissingChoice] = useState<Map<string, 'port' | 'keep' | 'remove'>>(new Map())
   const [busy, setBusy] = useState(false)
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState('')
+  /**
+   * Live progress while porting. Each mod decompiles once and then runs Gradle,
+   * so a run is measured in minutes per mod — a spinner with no text is how a
+   * working update gets cancelled part way through.
+   */
+  const [progress, setProgress] = useState<string[]>([])
+  const [ported, setPorted] = useState<{ summary: string; results: { file: string; ok: boolean; stage: string; error?: string; projectDir?: string }[] } | null>(null)
   const [done, setDone] = useState<{ backup?: string; updated: number; removed: number; failed: { file: string; error?: string }[] } | null>(null)
+  /**
+   * Compact & Optimise — the one action here that deletes the loose jars.
+   * It is independent of the update plan (it works on the pack as it stands)
+   * and it takes its own backup first, which is why it lives outside `plan`.
+   */
+  const [packed, setPacked] = useState<{ compacted: boolean; nested: number; name: string }>({ compacted: false, nested: 0, name: '000-compact.jar' })
+  const [compactBusy, setCompactBusy] = useState(false)
+  const [compactLog, setCompactLog] = useState<string[]>([])
+  const [compactDone, setCompactDone] = useState<Awaited<ReturnType<typeof api.pack.compact>> | null>(null)
+  const [restoreDone, setRestoreDone] = useState<Awaited<ReturnType<typeof api.pack.restore>> | null>(null)
 
   // What the pack says it currently runs, so the target starts somewhere sensible.
   useEffect(() => {
     if (!dir) return
     void api.pack.version(dir).then((v) => {
       setCurrent(v)
-      if (v.mcVersion) setMc((m) => m || v.mcVersion || '')
-      if (v.family === 'neoforge' || v.family === 'forge' || v.family === 'fabric') setLoader(v.family)
+      if (v.mcVersion) {
+        setMc((m) => m || v.mcVersion || '')
+        setSrcMc((s) => s || v.mcVersion || '')
+      }
+      const family = v.family
+      if (family === 'neoforge' || family === 'forge' || family === 'fabric') {
+        setLoader(family)
+        setSrcLoader((s) => s || family)
+      }
     })
   }, [dir])
 
@@ -90,6 +129,53 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
     })
   }, [mc, loader])
 
+  // Whether the pack is already in one file, so the panel offers Restore
+  // instead of Compact without the user having to remember which state it is in.
+  useEffect(() => {
+    if (!dir) return
+    void api.pack.compactState(dir).then(setPacked)
+  }, [dir])
+
+  // The porting run streams its own progress; without it the convert button
+  // would sit on "Updating…" for ten minutes with nothing to look at.
+  useEffect(() => {
+    const off = api.events.onPackPortLine((p) => {
+      setProgress((prev) => [...prev.slice(-80), `${p.file} — ${p.line}`])
+    })
+    return off
+  }, [])
+
+  async function runCompact(): Promise<void> {
+    if (!dir) return
+    setCompactBusy(true)
+    setCompactLog([])
+    setCompactDone(null)
+    setRestoreDone(null)
+    try {
+      const res = await api.pack.compact({ dir, mcVersion: srcMc || undefined })
+      setCompactLog(res.lines ?? [])
+      setCompactDone(res)
+      if (res.ok) setPacked({ compacted: true, nested: res.nested ?? 0, name: '000-compact.jar' })
+    } finally {
+      setCompactBusy(false)
+    }
+  }
+
+  async function runRestore(): Promise<void> {
+    if (!dir) return
+    setCompactBusy(true)
+    setCompactLog([])
+    setCompactDone(null)
+    setRestoreDone(null)
+    try {
+      const res = await api.pack.restore(dir)
+      setRestoreDone(res)
+      if (res.ok) setPacked({ compacted: false, nested: 0, name: '000-compact.jar' })
+    } finally {
+      setCompactBusy(false)
+    }
+  }
+
   async function buildPlan(): Promise<void> {
     if (!dir) {
       onToast('Pick the pack folder first — the button above does that', 'err')
@@ -104,14 +190,31 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
     setPlan(null)
     setDone(null)
     try {
-      const res = await api.pack.wholePlan({ dir, mcVersion: mc, family: loader, loaderVersion })
+      const res = await api.pack.wholePlan({
+        dir,
+        mcVersion: mc,
+        family: loader,
+        loaderVersion,
+        // What the pack is on is as much a part of the plan as what it is going
+        // to; for a pack that declares nothing it is the only part that lets the
+        // port step run at all.
+        current: { mcVersion: srcMc || undefined, family: srcLoader || undefined }
+      })
       if (!res.ok || !res.plan) {
         setError(res.error ?? 'Could not work out an update plan.')
         return
       }
       setPlan(res.plan)
       setChosen(new Set(res.plan.mods.filter((m: PackPlanMod) => m.selected).map((m: PackPlanMod) => m.file)))
-      setRemoving(new Set())
+      setMissingChoice(
+        new Map(
+          res.plan.mods
+            .filter((m: PackPlanMod) => m.status === 'missing-build')
+            .map((m: PackPlanMod) => [m.file, 'port' as const])
+        )
+      )
+      setProgress([])
+      setPorted(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -123,8 +226,12 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
     if (!plan) return
     setApplying(true)
     setError('')
+    setProgress([])
+    setPorted(null)
+    const removing = [...missingChoice].filter(([, v]) => v === 'remove').map(([f]) => f)
+    const toPort = [...missingChoice].filter(([, v]) => v === 'port').map(([f]) => f)
     try {
-      const res = await api.pack.applyWhole({ plan, selected: [...chosen], alsoRemove: [...removing] })
+      const res = await api.pack.applyWhole({ plan, selected: [...chosen], alsoRemove: removing })
       if (!res.ok && res.failed?.length) {
         setError(`${res.failed.length} step(s) did not complete — see below. Your pack was backed up to ${res.backup ?? 'the backup folder'} first.`)
       }
@@ -132,7 +239,31 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
         setDone({ backup: res.backup, updated: res.updated, removed: res.removed ?? 0, failed: res.failed ?? [] })
         onToast(`Updated ${res.updated} mod${res.updated === 1 ? '' : 's'}${res.removed ? `, removed ${res.removed}` : ''}`)
       }
-      if (res.error) setError(res.error)
+      if (res.error) {
+        // The update aborted before it wrote anything. Porting into a pack that
+        // was deliberately left alone would be the opposite of what was asked.
+        setError(res.error)
+        return
+      }
+
+      /*
+       * The third leg, on the same click: mods with no build for the target are
+       * ported to it rather than left behind. It runs *after* the swap, so a
+       * pack that failed to update is never also being rebuilt underneath the
+       * user, and each failure leaves its own jar exactly where it was.
+       */
+      if (toPort.length) {
+        const res2 = await api.pack.portMissing({ plan, files: toPort })
+        setPorted({ summary: res2.summary ?? '', results: res2.results ?? [] })
+        if (res2.error) setError(res2.error)
+        const okCount = (res2.results ?? []).filter((r) => r.ok).length
+        onToast(
+          okCount === toPort.length
+            ? `Ported ${okCount} mod${okCount === 1 ? '' : 's'} to ${plan.target.mcVersion}`
+            : `${okCount} of ${toPort.length} mods ported — the rest are listed below`,
+          okCount === toPort.length ? 'ok' : 'err'
+        )
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -148,11 +279,10 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
       return next
     })
   }
-  const toggleRemove = (file: string, on: boolean): void => {
-    setRemoving((prev) => {
-      const next = new Set(prev)
-      if (on) next.add(file)
-      else next.delete(file)
+  const setChoice = (file: string, choice: 'port' | 'keep' | 'remove'): void => {
+    setMissingChoice((prev) => {
+      const next = new Map(prev)
+      next.set(file, choice)
       return next
     })
   }
@@ -162,22 +292,65 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
   const missing = plan?.mods.filter((m) => m.status === 'missing-build') ?? []
   const unknown = plan?.mods.filter((m) => m.status === 'unidentified') ?? []
   const chosenCount = [...chosen].length
+  const portCount = [...missingChoice.values()].filter((v) => v === 'port').length
+  const removeCount = [...missingChoice.values()].filter((v) => v === 'remove').length
 
   return (
     <div className="upgrade">
       <h3 className="upgrade-title">Update the whole pack</h3>
       <div className="upgrade-sub">
-        Brings every mod and the loader's own files to the version you pick. The Minecraft jar and everything in
-        <code>bin/</code> are never touched, your configs are kept, and a backup is written before anything changes.
+        Read the plan, change anything you want to, then convert on a single click: every mod with a build for the version
+        you pick is replaced with it, every mod without one is <b>ported</b> to it, and the loader&apos;s own files are
+        rewritten. The Minecraft jar and everything in <code>bin/</code> are never touched, your configs are kept, and a
+        backup is written before anything changes.
       </div>
 
-      {current.mcVersion && (
-        <div className="upgrade-current">
-          This pack currently launches <strong>{current.mcVersion}</strong>
-          {current.family && current.family !== 'unknown' ? ` with ${current.family}` : ''}
-          {current.loaderVersion ? ` ${current.loaderVersion}` : ''} — from <code>bin/version</code>.
+      {/*
+        What the pack is on today. Detection can be silent — a 1.2.5 pack has
+        no `bin/version`, no asset naming a version and no two jars whose file
+        names agree — and the port step will not start without an answer, so
+        the answer has somewhere to be given rather than being a dead end.
+      */}
+      <div className="upgrade-source">
+        <div className="upgrade-source-head">
+          This pack is on
+          {current.mcVersion
+            ? ` — detected ${current.mcVersion}${
+                current.family && current.family !== 'unknown' ? ` ${current.family}` : ''
+              }${current.loaderVersion ? ` ${current.loaderVersion}` : ''}`
+            : ' — nothing in the pack says'}
         </div>
-      )}
+        <div className="upgrade-row">
+          <label>
+            <span>Minecraft version</span>
+            <select value={srcMc} onChange={(e) => setSrcMc(e.target.value)}>
+              <option value="">unknown…</option>
+              {srcMc && !versions.some((v) => v.id === srcMc) && <option value={srcMc}>{srcMc}</option>}
+              {versions.map((v) => (
+                <option key={v.id} value={v.id}>
+                  {v.id}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>Mod loader</span>
+            <select value={srcLoader} onChange={(e) => setSrcLoader(e.target.value as Loader | '')}>
+              <option value="">unknown…</option>
+              {LOADERS.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {!srcMc && (
+            <div className="upgrade-source-note">
+              Without it the port step stops on every mod — nothing can be compared against {mc || 'the target version'}.
+            </div>
+          )}
+        </div>
+      </div>
 
       <div className="upgrade-row">
         <label>
@@ -254,16 +427,30 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
                 <strong>{missing.length} mod{missing.length === 1 ? '' : 's'} with no {plan.target.mcVersion} build</strong>
               </div>
               <div className="upgrade-note">
-                Leaving these on disk keeps your pack complete but they will not load on {plan.target.mcVersion}. Tick one to
-                <em> remove</em> it — that is the only way this update deletes anything, and it is backed up first.
+                Nothing here has a {plan.target.mcVersion} build to download, so each one is your call.{' '}
+                <b>Port it</b> — decompiled, ported to {plan.target.mcVersion}, built and put back in place of the old jar
+                (slow: each one runs a decompiler and a Gradle build, and it can fail if the code does not survive the
+                move). <b>Leave it</b>, where it stays on disk but will not load on {plan.target.mcVersion}.{' '}
+                <b>Remove it</b> — the only way this update deletes anything, and the jar is backed up first.
               </div>
-              {missing.map((m) => (
-                <label key={m.file} className="upgrade-item">
-                  <input type="checkbox" checked={removing.has(m.file)} onChange={(e) => toggleRemove(m.file, e.target.checked)} />
-                  <span className="upgrade-name">{m.name ?? m.modId ?? m.file}</span>
-                  <span className="upgrade-reason">{removing.has(m.file) ? 'will be removed' : `keep on disk (no build for ${plan.target.mcVersion})`}</span>
-                </label>
-              ))}
+              {missing.map((m) => {
+                const choice = missingChoice.get(m.file) ?? 'port'
+                return (
+                  <label key={m.file} className="upgrade-item">
+                    <span className="upgrade-name">{m.name ?? m.modId ?? m.file}</span>
+                    <span className="upgrade-reason">{m.reason}</span>
+                    <select
+                      className="upgrade-choice"
+                      value={choice}
+                      onChange={(e) => setChoice(m.file, e.target.value as 'port' | 'keep' | 'remove')}
+                    >
+                      <option value="port">Port to {plan.target.mcVersion}</option>
+                      <option value="keep">Leave it as it is</option>
+                      <option value="remove">Remove it</option>
+                    </select>
+                  </label>
+                )
+              })}
             </div>
           )}
 
@@ -375,15 +562,24 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
           <div className="upgrade-actions">
             <button
               className="small primary"
-              disabled={applying || (chosenCount === 0 && removing.size === 0)}
+              disabled={applying || (chosenCount === 0 && portCount === 0 && removeCount === 0)}
               onClick={() => void apply()}
             >
               {applying
-                ? 'Updating…'
-                : `Back up and update ${chosenCount} mod${chosenCount === 1 ? '' : 's'}${removing.size ? `, remove ${removing.size}` : ''}`}
+                ? 'Converting…'
+                : `Convert: update ${chosenCount} mod${chosenCount === 1 ? '' : 's'}${portCount ? `, port ${portCount}` : ''}${removeCount ? `, remove ${removeCount}` : ''}`}
             </button>
             <span className="upgrade-hint">Backup goes to <code>{plan.backup.dir}</code></span>
           </div>
+          {(applying || progress.length > 0) && (
+            <div className="upgrade-progress">
+              {progress.length === 0 ? (
+                <div>Backing up, downloading and swapping…</div>
+              ) : (
+                progress.slice(-10).map((line, i) => <div key={`${i}-${line}`}>{line}</div>)
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -412,6 +608,109 @@ export default function PackUpgrade({ dir, onToast }: Props): JSX.Element {
           )}
         </div>
       )}
+
+      {ported && (
+        <div className={`upgrade-done ${ported.results.some((r) => !r.ok) ? 'bad' : ''}`}>
+          <strong>{ported.summary}</strong>
+          {ported.results.length > 0 && (
+            <ul>
+              {ported.results.map((r) => (
+                <li key={r.file}>
+                  <code>{r.file}</code> — {r.ok ? `ported and installed (${r.stage})` : `failed at ${r.stage}: ${r.error}`}
+                  {!r.ok && r.projectDir && (
+                    <>
+                      {' '}
+                      · the generated project is at <code>{r.projectDir}</code>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+          {ported.results.some((r) => !r.ok) && (
+            <div className="upgrade-hint" style={{ marginTop: 6 }}>
+              A mod that failed to port is still in <code>mods/</code> exactly as it was — it will not load on{' '}
+              {plan?.target.mcVersion}, but nothing was lost. The generated project can be opened and worked on by hand.
+            </div>
+          )}
+        </div>
+      )}
+
+      {/*
+        Compact & Optimise. Available whether or not a plan has been read: it
+        is not part of the update, it is what you do to a pack you are finished
+        with — one file to move, with the loader still finding every mod in it.
+      */}
+      <div className="upgrade-compact">
+        <div className="upgrade-compact-head">
+          <strong>Compact &amp; optimise</strong>
+          <span>
+            {packed.compacted
+              ? `${packed.name} holds ${packed.nested} mod${packed.nested === 1 ? '' : 's'}`
+              : 'back the pack up, recompress every mod, put them all in one file'}
+          </span>
+        </div>
+
+        {packed.compacted ? (
+          <div className="upgrade-row">
+            <button className="small" onClick={() => void runRestore()} disabled={compactBusy}>
+              {compactBusy ? 'Working…' : `Restore ${packed.nested} mod${packed.nested === 1 ? '' : 's'}`}
+            </button>
+            <div className="upgrade-source-note">
+              The mods are inside <code>{packed.name}</code>. Restore puts them back as individual files so they can be
+              updated or ported.
+            </div>
+          </div>
+        ) : (
+          <div className="upgrade-row">
+            <button className="small" onClick={() => void runCompact()} disabled={compactBusy || !dir}>
+              {compactBusy ? 'Working…' : 'Compact this pack'}
+            </button>
+            <div className="upgrade-source-note">
+              A copy of the whole pack is saved first, and the loose jars are only removed once the new file has been
+              read back and verified.
+            </div>
+          </div>
+        )}
+
+        {compactDone?.ok && (
+          <div className="upgrade-compact-result">
+            <strong>
+              {compactDone.filesBefore} file(s) → 1 · {humanBytes(compactDone.bytesBefore ?? 0)} →{' '}
+              {humanBytes(compactDone.bytesAfter ?? 0)}
+              {compactDone.bytesBefore && compactDone.bytesAfter
+                ? ` (${((1 - compactDone.bytesAfter / compactDone.bytesBefore) * 100).toFixed(1)}% smaller)`
+                : ''}
+            </strong>
+            <div>
+              {compactDone.nested} mod(s) packed · {compactDone.dropped ?? 0} junk entry/entries dropped
+              {compactDone.duplicates?.length ? ` · ${compactDone.duplicates.length} duplicate file(s) removed` : ''}
+            </div>
+            <div>
+              Backup at <code>{compactDone.backupDir}</code>
+            </div>
+            {compactDone.warning && <div className="upgrade-compact-warn">{compactDone.warning}</div>}
+          </div>
+        )}
+        {compactDone && !compactDone.ok && <div className="upgrade-error">{compactDone.error}</div>}
+
+        {restoreDone?.ok && (
+          <div className="upgrade-compact-result">
+            <strong>
+              Restored {restoreDone.restored} mod(s) · {humanBytes(restoreDone.bytes)}
+            </strong>
+          </div>
+        )}
+        {restoreDone && !restoreDone.ok && <div className="upgrade-error">{restoreDone.error}</div>}
+
+        {compactLog.length > 0 && (
+          <ul className="upgrade-compact-log">
+            {compactLog.map((line, i) => (
+              <li key={i}>{line}</li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   )
 }

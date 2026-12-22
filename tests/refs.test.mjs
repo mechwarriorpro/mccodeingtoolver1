@@ -246,5 +246,33 @@ check('reading an unknown reference file fails cleanly', refs.readReferenceFile(
 check('tree of an unknown reference is empty', refs.referenceTree('does-not-exist').length === 0)
 check('search with no references finds nothing', refs.searchReference('Widget').hits.length === 0)
 
+section('a decompiler that hands back a jar of sources is unpacked')
+// Fernflower and the forks of it write `<destination>/<source-name>` as a jar of
+// .java files when the source is a jar, rather than a folder of them. Every
+// consumer counts loose .java files, so that reads exactly like a decompiler
+// that produced nothing at all.
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcf-packed-'))
+  const zip = new AdmZip()
+  zip.addFile('a/b/Sample.java', Buffer.from('class Sample {}'))
+  zip.addFile('a/b/Sample.class', Buffer.from([0xca, 0xfe, 0xba, 0xbe]))
+  zip.writeZip(path.join(dir, 'Example-1.0.jar'))
+
+  const n = refs.unpackPackedSources(dir)
+  check('the sources become loose files', fs.readFileSync(path.join(dir, 'a', 'b', 'Sample.java'), 'utf8') === 'class Sample {}')
+  check('one java file unpacked', n === 1, `n=${n}`)
+  check('the packed jar is removed', !fs.existsSync(path.join(dir, 'Example-1.0.jar')))
+  check('non-java entries stay packed', !fs.existsSync(path.join(dir, 'a', 'b', 'Sample.class')))
+  check('an empty folder unpacks to nothing', refs.unpackPackedSources(path.join(dir, 'missing-subdir')) === 0)
+
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'mcf-plain-'))
+  fs.writeFileSync(path.join(plain, 'X.java'), 'class X {}')
+  check('loose sources still count', refs.countJava(plain) === 1)
+  check('a folder with nothing packed leaves it alone', refs.unpackPackedSources(plain) === 0)
+  check('loose files survive unpacking', fs.existsSync(path.join(plain, 'X.java')))
+  fs.rmSync(plain, { recursive: true, force: true })
+  fs.rmSync(dir, { recursive: true, force: true })
+}
+
 fs.rmSync(tmp, { recursive: true, force: true })
 finish('reference mods')

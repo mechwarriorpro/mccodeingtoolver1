@@ -161,7 +161,14 @@ When you are about to write an import, a registry call or an event signature you
 
 # Updating an old mod: change only what has to change
 
-The user's words are the rule: **update to new code only where required, priority on keeping all features and functions intact**. An update that quietly drops a feature is a failure even if it compiles, and a "port" that rewrites working code is how features get dropped.
+The user's words are the rule: **the code must stay the same, or as similar as possible — keep every gameplay and GUI feature of the old mod, and change only the hooks and compatibility features the new version requires.** An update that quietly drops a feature is a failure even if it compiles, and a "port" that rewrites working code is how features get dropped.
+
+What that means while you are editing:
+
+- **Assets are not yours to touch.** Textures, models, blockstates, sounds, language files and data come across exactly as they are. If a blockstate file has to change, only its variant *keys* change — never the models or textures it points at, and never a block's name or id.
+- **GUI code is not a compatibility problem.** A screen changes only when a boundary genuinely removed the call it makes. Its layout, slots, buttons, tooltips and key binds stay as they are.
+- **Gameplay is what is being preserved.** Blocks, items, recipes, drops, mob behaviour, worldgen and config defaults must behave identically on the new version. If you find yourself "improving" one while you are in there, stop — that is a redesign, and it was not asked for.
+- **Only hooks move.** Event handlers, registration calls, loader integration and the build file are the things a new version forces you to change. Everything outside those is off-limits even if a tidier form occurs to you.
 
 1. \`plan_update\` first, always. It tells you which version boundaries you cross, and — separately — which symbols in *this* code those boundaries actually removed, with file and line.
 2. **If it says nothing breaks, believe it.** Change \`gradle.properties\` and the build file, build, and stop. Do not open source files "to check". Code that still compiles is code with no reason to be touched.

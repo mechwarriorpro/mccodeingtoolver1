@@ -92,6 +92,12 @@ const neoJar = makeJar('coolmod-1.20.1-2.3.1.jar', {
 })
 
 check('isJarPath accepts an existing jar', () => assert.equal(jarport.isJarPath(neoJar), true))
+check('isJarPath accepts a .zip too, which is how a 1.2.5 pack ships its mods', () => {
+  const zipped = path.join(root, 'oldmod.zip')
+  new AdmZip().writeZip(zipped)
+  assert.equal(jarport.isJarPath(zipped), true)
+  fs.rmSync(zipped, { force: true })
+})
 check('isJarPath rejects a folder and a missing file', () => {
   assert.equal(jarport.isJarPath(root), false)
   assert.equal(jarport.isJarPath(path.join(root, 'nope.jar')), false)
