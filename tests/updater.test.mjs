@@ -134,8 +134,22 @@ check('the cache folder is named after the app, as electron-updater expects', ()
 /* ---------------------------------------------- friendlyUpdaterError */
 
 check('a missing release reads as "nothing published yet"', () => {
-  assert.match(friendlyUpdaterError('404 Not Found'), /No published release/i)
   assert.match(friendlyUpdaterError('Cannot find latest.yml'), /No published release/i)
+  assert.match(friendlyUpdaterError('No published versions on GitHub'), /No published release/i)
+  assert.match(
+    friendlyUpdaterError(
+      'Unable to find latest version on GitHub (https://github.com/o/r/releases/latest), please ensure a production release exists: HttpError: 404 Not Found'
+    ),
+    /No published release/i
+  )
+})
+
+check('a release missing the file it advertised is not called "nothing published"', () => {
+  const msg = friendlyUpdaterError(
+    'HttpError: 404 Not Found - GET https://github.com/o/r/releases/download/v1.2.3/MC-Forge-Agent-Setup-1.2.3.exe'
+  )
+  assert.match(msg, /does not contain the update file/i)
+  assert.doesNotMatch(msg, /No published release/i)
 })
 
 check('a network failure tells the user to check the connection', () => {

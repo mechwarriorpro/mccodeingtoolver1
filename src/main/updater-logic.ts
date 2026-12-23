@@ -71,8 +71,18 @@ export function updaterCachePath(opts: {
  */
 export function friendlyUpdaterError(message: string): string {
   const m = message || 'unknown error'
-  if (/404|latest\.yml|Cannot find channel|No published versions/i.test(m)) {
+  // The release itself is missing or unreadable — no feed entry, no channel
+  // file, no latest tag. That really is the whole answer, so say it plainly.
+  if (/latest\.yml|Cannot find channel|No published versions|Unable to find latest version on GitHub/i.test(m)) {
     return 'No published release was found to update from yet.'
+  }
+  // The release was found and the new version announced — it is the file on it
+  // that is not there. Calling this "nothing published yet" sent people looking
+  // for a release that was sitting in front of them, which is exactly what
+  // happened when a release's installer was attached under a different name
+  // than `latest.yml` promised.
+  if (/404/.test(m)) {
+    return 'The release does not contain the update file it advertised. Download it from the GitHub releases page instead.'
   }
   if (/net::|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|InternetException|certificate/i.test(m)) {
     return 'Could not reach GitHub. Check your connection and try again.'

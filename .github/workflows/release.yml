@@ -112,6 +112,46 @@ jobs:
       - name: List build output
         run: Get-ChildItem release | Format-Table Name, Length
 
+      - name: Name the installer exactly as latest.yml promises
+        # `latest.yml` is the contract the installed app downloads against. It
+        # records the GitHub-safe name electron-builder computed (spaces ->
+        # dashes), but the file on disk keeps its spaces and the release action
+        # then rewrites those to dots — so the release carried a name the
+        # contract never promised, the update check succeeded, and every
+        # download 404'd. Rename to the promised name before anything is
+        # attached, so a future productName cannot quietly break this again.
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          if (-not (Test-Path release/latest.yml)) {
+            Write-Host '::error title=update::release/latest.yml was not generated'
+            exit 1
+          }
+          $yml = Get-Content release/latest.yml -Raw
+          if ($yml -notmatch '(?m)^path:\s*(.+?)\s*$') {
+            Write-Host '::error title=update::latest.yml has no path: entry'
+            exit 1
+          }
+          $want = $Matches[1].Trim()
+          $exe = Get-ChildItem release -Filter '*.exe' | Select-Object -First 1
+          if (-not $exe) {
+            Write-Host '::error title=update::no installer was built into release/'
+            exit 1
+          }
+          if ($exe.Name -ne $want) {
+            "renaming $($exe.Name) -> $want"
+            Rename-Item -LiteralPath $exe.FullName -NewName $want
+            $map = "$($exe.FullName).blockmap"
+            if (Test-Path -LiteralPath $map) {
+              Rename-Item -LiteralPath $map -NewName "$want.blockmap"
+            }
+          }
+          if (-not (Test-Path -LiteralPath "release/$want")) {
+            Write-Host "::error title=update::release/$want is missing after the rename"
+            exit 1
+          }
+          "installer matches latest.yml: $want"
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:

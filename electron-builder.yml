@@ -56,7 +56,13 @@ win:
   target:
     - target: nsis
       arch: [x64]
-  artifactName: ${productName}-Setup-${version}.${ext}
+  # No spaces, ever. electron-builder writes the name it would use on GitHub
+  # (spaces turned into dashes) into `latest.yml`, while the release action
+  # rewrites the spaces in the real file name into dots — so one installer ends
+  # up advertised under a name the release never carried, the check reports the
+  # new version happily, and the download 404s. A name with no spaces is safe
+  # for both of them and needs no reconciling.
+  artifactName: MC-Forge-Agent-Setup-${version}.${ext}
 nsis:
   oneClick: false
   perMachine: false
